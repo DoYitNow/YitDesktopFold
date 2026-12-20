@@ -34,6 +34,7 @@ public partial class App : Application
     private MainWindow? _lastActiveWindow;
     private int _nativeVisibilityRestoredForExit;
     private bool _ownsMutex;
+    private bool _startupLoaded;
 
     public bool IsExiting { get; private set; }
 
@@ -65,6 +66,7 @@ public partial class App : Application
         base.OnStartup(e);
 
         _state = _stateStore.Load();
+        _startupLoaded = true;
         AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
         if (_state.Folders.Count == 0)
         {
@@ -73,11 +75,7 @@ public partial class App : Application
 
         _desktopCatalog = new DesktopCatalogService();
         var catalogChanged = _desktopCatalog.Reconcile(_state);
-        var visibilityChanged = _nativeVisibility.Synchronize(_state);
-        if (catalogChanged || visibilityChanged)
-        {
-            _stateStore.Save(_state);
-        }
+        SynchronizeVisibility(_state.Folders.SelectMany(folder => folder.Shortcuts), catalogChanged);
         _desktopCatalog.CatalogChanged += DesktopCatalog_CatalogChanged;
 
         _saveTimer = new DispatcherTimer(DispatcherPriority.ApplicationIdle)
@@ -93,6 +91,10 @@ public partial class App : Application
             }
         };
 
+        _displays = new DisplayLayout(DisplayPlacementService.EnumerateMonitors());
+        _displays.RememberKnown(_state.Folders);
+        _startupBounds = _displays.Plan(_state.Folders);
+        _displayTimer.Tick += RestoreDisplays;
         foreach (var folder in _state.Folders)
         {
             CreateWindow(folder);
@@ -124,6 +126,93 @@ public partial class App : Application
         {
             window.Show();
         }
+        // Recheck after WPF completes initial layout and Explorer settles.
+        QueueDisplayRestore(false);
+    }
+
+    private DisplayLayout _displays = new([]);
+    private DisplayLayout? _candidate;
+    private readonly DispatcherTimer _displayTimer = new(DispatcherPriority.Background);
+    private Dictionary<Guid, DisplayPlacementService.PhysicalRect> _startupBounds = [];
+    private bool _applyingLayout;
+    private int _displayRetries;
+    internal int DisplayRevision { get; private set; }
+
+    internal void InitializePlacement(MainWindow window)
+    {
+        if (_startupBounds.Remove(window.FolderState.Id, out var bounds))
+            window.RestorePlacement(bounds);
+    }
+
+    internal void QueueDisplayRestore(bool topologyChanged)
+    {
+        if (IsExiting || _applyingLayout) return;
+        if (topologyChanged) DisplayRevision++;
+        _candidate = null;
+        _displayRetries = 0;
+        if (_displayTimer.IsEnabled && !topologyChanged) return;
+        ScheduleDisplayCheck(140);
+    }
+
+    private void ScheduleDisplayCheck(int milliseconds)
+    {
+        _displayTimer.Stop();
+        _displayTimer.Interval = TimeSpan.FromMilliseconds(milliseconds);
+        _displayTimer.Start();
+    }
+
+    private void RestoreDisplays(object? sender, EventArgs e)
+    {
+        _displayTimer.Stop();
+        if (IsExiting) return;
+        if (_windows.Any(w => w.IsEditingBounds))
+        {
+            ScheduleDisplayCheck(100);
+            return;
+        }
+        var snapshot = new DisplayLayout(DisplayPlacementService.EnumerateMonitors());
+        if (!snapshot.Available || _candidate is null || !snapshot.SameGeometry(_candidate))
+        {
+            _candidate = snapshot;
+            if (++_displayRetries <= 8) ScheduleDisplayCheck(100);
+            return;
+        }
+
+        _candidate = null;
+        _displays = snapshot;
+        snapshot.RememberKnown(_state.Folders);
+        var plan = snapshot.Plan(_state.Folders);
+        _applyingLayout = true;
+        try
+        {
+            foreach (var window in _windows)
+            {
+                window.RestorePlacement(plan.TryGetValue(window.FolderState.Id, out var bounds) ? bounds : null);
+            }
+        }
+        finally
+        {
+            _applyingLayout = false;
+        }
+    }
+
+    internal void CommitPlacement(MainWindow window)
+    {
+        if (_applyingLayout || IsExiting || DisplayPlacementService.Bounds(window) is not { } bounds) return;
+        if (_displayTimer.IsEnabled && !_displays.SameGeometry(new DisplayLayout(DisplayPlacementService.EnumerateMonitors())))
+            return;
+
+        var folder = window.FolderState;
+        if (!_displays.Commit(folder, DisplayPlacementService.Monitor(window), bounds, _state.Folders))
+        {
+            QueueDisplayRestore(true);
+            return;
+        }
+        folder.Left = window.Left;
+        folder.Top = window.Top;
+        folder.Width = window.Width;
+        folder.Height = window.Height;
+        QueueSave();
     }
 
     public MainWindow CreateOrganizer(MainWindow? anchor = null)
@@ -174,30 +263,30 @@ public partial class App : Application
             }
         }
 
-        window.CaptureState();
-        var unassignedItems = window.FolderState.Shortcuts.ToArray();
-        _windows.Remove(window);
-        _state.Folders.Remove(window.FolderState);
-        foreach (var item in unassignedItems)
+        var folder = window.FolderState;
+        var index = _state.Folders.IndexOf(folder);
+        try
         {
-            try
+            foreach (var item in folder.Shortcuts)
             {
                 _nativeVisibility.ShowUnassignedItem(item);
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
-            {
-                // The real item remains safe in Desktop; Explorer may require a manual refresh.
-            }
+            _state.Folders.RemoveAt(index);
+            _stateStore.Save(_state);
         }
-        _iconService.RetainOnly(_state.Folders.SelectMany(folder => folder.Shortcuts).Select(item => item.LaunchPath));
+        catch (Exception e) when (DesktopNativeVisibilityService.IsAccessFailure(e))
+        {
+            if (!_state.Folders.Contains(folder)) _state.Folders.Insert(index, folder);
+            SynchronizeVisibility(folder.Shortcuts, metadataChanged: true);
+            GetTargetWindow()?.ShowSaveFailure(e.Message);
+            return false;
+        }
+
+        _windows.Remove(window);
+        _iconService.RetainOnly(_state.Folders.SelectMany(f => f.Shortcuts).Select(item => item.LaunchPath));
         _lastActiveWindow = _windows.LastOrDefault();
         MainWindow = _windows[0];
         window.CloseForRemoval();
-        if (!TrySaveAll(out var error))
-        {
-            _lastActiveWindow?.ShowSaveFailure(error);
-        }
-
         return true;
     }
 
@@ -357,6 +446,8 @@ public partial class App : Application
         ApplyAppearanceToAll(_state.Appearance, animate: false);
         if (TrySaveAll(out error))
         {
+            if (previousIconLayoutMode != snapshot.IconLayoutMode && target.Width > previousWidth)
+                QueueDisplayRestore(false);
             _settingsSession = null;
             return true;
         }
@@ -539,7 +630,6 @@ public partial class App : Application
 
     public int MoveDesktopItemsToDesktop(Guid sourceFolderId, string desktopIdentity)
     {
-        _saveTimer?.Stop();
         var source = _state.Folders.FirstOrDefault(folder => folder.Id == sourceFolderId);
         var primaryItem = source?.Shortcuts.FirstOrDefault(candidate => string.Equals(
             candidate.DesktopIdentity,
@@ -553,64 +643,47 @@ public partial class App : Application
         var items = primaryItem.IsSelected
             ? source.Shortcuts.Where(item => item.IsSelected).ToArray()
             : [primaryItem];
-        var restoredItems = new List<ShortcutItem>();
-        foreach (var item in items)
+        // Remove only from the view in the release frame. The durable model
+        // continues to own the items until the Shell restoration succeeds.
+        var view = FindWindow(sourceFolderId);
+        foreach (var item in items) view?.Items.Remove(item);
+        Dispatcher.BeginInvoke(() =>
         {
-            source.Shortcuts.Remove(item);
-            _iconService.Forget(item.LaunchPath);
-            restoredItems.Add(item);
-        }
-
-        FindWindow(sourceFolderId)?.SynchronizeItemsFromState();
-        if (restoredItems.Count > 0)
-        {
-            Dispatcher.BeginInvoke(
-                () => RestoreNativeDesktopItems(sourceFolderId, restoredItems),
-                DispatcherPriority.Background);
-        }
-        return restoredItems.Count;
-    }
-
-    private void RestoreNativeDesktopItems(Guid sourceFolderId, IReadOnlyList<ShortcutItem> items)
-    {
-        var source = _state.Folders.FirstOrDefault(folder => folder.Id == sourceFolderId);
-        var failed = new List<ShortcutItem>();
-        foreach (var item in items)
-        {
-            if (_state.Folders.Any(folder => folder.Shortcuts.Any(candidate =>
-                    string.Equals(
-                        candidate.DesktopIdentity,
-                        item.DesktopIdentity,
-                        StringComparison.OrdinalIgnoreCase))))
+            if (IsExiting || !_state.Folders.Contains(source)) return;
+            var previous = source.Shortcuts.ToList();
+            var failures = 0;
+            foreach (var item in items)
             {
-                continue;
+                if (!source.Shortcuts.Contains(item)) continue;
+                try
+                {
+                    _nativeVisibility.ShowUnassignedItem(item);
+                    source.Shortcuts.Remove(item);
+                    _iconService.Forget(item.LaunchPath);
+                }
+                catch (Exception e) when (DesktopNativeVisibilityService.IsAccessFailure(e))
+                {
+                    failures++;
+                }
             }
 
-            try
+            if (!TrySaveAll(out var error))
             {
-                _nativeVisibility.ShowUnassignedItem(item);
+                source.Shortcuts = previous;
+                SynchronizeVisibility(items.Where(previous.Contains), metadataChanged: true);
+                view?.ShowSaveFailure(error);
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
+            view?.SynchronizeItemsFromState();
+            if (failures > 0)
             {
-                failed.Add(item);
+                view?.ShowToast($"有 {failures} 个项目无法恢复，已保留在整理块中");
             }
-        }
-
-        if (source is not null && failed.Count > 0)
-        {
-            source.Shortcuts.AddRange(failed);
-            FindWindow(sourceFolderId)?.SynchronizeItemsFromState();
-        }
-
-        if (!TrySaveAll(out var error))
-        {
-            FindWindow(sourceFolderId)?.ShowSaveFailure(error);
-        }
+        }, DispatcherPriority.Background);
+        return items.Length;
     }
 
     public int AssignDesktopItems(Guid targetFolderId, IEnumerable<string> paths)
     {
-        _saveTimer?.Stop();
         var target = _state.Folders.FirstOrDefault(folder => folder.Id == targetFolderId);
         if (target is null || _desktopCatalog is null)
         {
@@ -661,132 +734,44 @@ public partial class App : Application
 
     private void SuppressAssignedDesktopItems(Guid targetFolderId, IReadOnlyList<ShortcutItem> items)
     {
-        var target = _state.Folders.FirstOrDefault(folder => folder.Id == targetFolderId);
-        if (target is null)
+        if (IsExiting) return;
+        var assigned = items.Where(item => _state.Folders.Any(folder => folder.Shortcuts.Contains(item))).ToArray();
+        if (assigned.Length == 0) return;
+        var failed = SynchronizeVisibility(assigned, metadataChanged: true);
+        if (failed > 0)
         {
-            return;
+            FindWindow(targetFolderId)?.ShowToast($"已归类，但有 {failed} 个原始图标无法隐藏");
         }
+    }
 
-        var failed = new HashSet<ShortcutItem>();
-        foreach (var item in items)
+    private int SynchronizeVisibility(IEnumerable<ShortcutItem> items, bool metadataChanged)
+    {
+        try
         {
-            if (!target.Shortcuts.Contains(item))
-            {
-                continue;
-            }
-
-            try
-            {
-                if (!_nativeVisibility.PrepareHideAssignedItem(item))
-                {
-                    failed.Add(item);
-                }
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
-            {
-                failed.Add(item);
-            }
+            return _nativeVisibility.Synchronize(items, () => _stateStore.Save(_state), metadataChanged);
         }
-
-        var prepared = items.Where(item => !failed.Contains(item) && target.Shortcuts.Contains(item)).ToArray();
-        var writeAheadSaved = true;
-        if (prepared.Length > 0 && !TrySaveAll(out var saveError))
+        catch (Exception e) when (DesktopNativeVisibilityService.IsAccessFailure(e))
         {
-            writeAheadSaved = false;
-            foreach (var item in prepared)
-            {
-                failed.Add(item);
-            }
-
-            FindWindow(targetFolderId)?.ShowSaveFailure(saveError);
-        }
-
-        foreach (var item in prepared.Where(item => !failed.Contains(item)))
-        {
-            try
-            {
-                if (!_nativeVisibility.ApplyPreparedHideAssignedItem(item))
-                {
-                    failed.Add(item);
-                }
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
-            {
-                failed.Add(item);
-            }
-        }
-
-        if (failed.Count > 0)
-        {
-            var retained = 0;
-            foreach (var item in failed)
-            {
-                try
-                {
-                    _nativeVisibility.ShowUnassignedItem(item);
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
-                {
-                    // The write-ahead state still retains enough ownership data for recovery.
-                }
-
-                if (!target.Shortcuts.Contains(item))
-                {
-                    continue;
-                }
-
-                // Keep the user's explicit classification even when the native
-                // icon cannot be suppressed (permissions on shared Public
-                // Desktop items). The item simply remains visible on the real
-                // desktop as a safe fallback; ownership is reset because no
-                // Windows state was actually changed.
-                item.NativeVisibilityManaged = false;
-                item.NativeShellVisibilityRestoreValue = null;
-                retained++;
-            }
-
-            FindWindow(targetFolderId)?.SynchronizeItemsFromState();
-            if (writeAheadSaved && !TrySaveAll(out var rollbackSaveError))
-            {
-                FindWindow(targetFolderId)?.ShowSaveFailure(rollbackSaveError);
-            }
-
-            if (retained > 0)
-            {
-                FindWindow(targetFolderId)?.ShowToast(
-                    retained == 1
-                        ? "已归类，但权限不足，无法隐藏桌面上的原始图标"
-                        : $"已归类 {retained} 个项目，但权限不足，无法隐藏桌面上的原始图标");
-            }
+            Dispatcher.BeginInvoke(() => GetTargetWindow()?.ShowSaveFailure(e.Message));
+            QueueSave();
+            return 0;
         }
     }
 
     public void RefreshDesktopCatalog()
     {
-        if (_desktopCatalog is null)
-        {
-            return;
-        }
-
-        var catalogChanged = _desktopCatalog.Reconcile(_state);
-        var visibilityChanged = _nativeVisibility.Synchronize(_state);
-        if (!catalogChanged && !visibilityChanged)
-        {
-            return;
-        }
-
-        SynchronizeAllWindows();
-        QueueSave();
+        if (IsExiting || _desktopCatalog is null) return;
+        var changed = _desktopCatalog.ReconcilePending(_state, out var paths);
+        if (!changed && paths is not null) return;
+        if (changed) SynchronizeAllWindows();
+        var affected = _state.Folders.SelectMany(folder => folder.Shortcuts)
+            .Where(item => paths is null || paths.Contains(item.LaunchPath));
+        SynchronizeVisibility(affected, metadataChanged: changed);
     }
 
     public bool TrySaveAll(out string? error)
     {
         _saveTimer?.Stop();
-        foreach (var window in _windows)
-        {
-            window.CaptureState();
-        }
-
         try
         {
             _state.StartWithWindows = StartupService.IsEnabled();
@@ -823,7 +808,6 @@ public partial class App : Application
             window.ShowOrganizer(activate: false);
         }
 
-        _lastActiveWindow?.ShowOrganizer(activate: false);
     }
 
     private MainWindow CreateWindow(OrganizerFolderState folder)
@@ -936,6 +920,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _saveTimer?.Stop();
+        _displayTimer.Stop();
         RestoreNativeVisibilityForExit();
         AppDomain.CurrentDomain.UnhandledException -= CurrentDomain_UnhandledException;
         if (_desktopMarqueeSelection is not null)
@@ -983,7 +968,7 @@ public partial class App : Application
 
     private void RestoreNativeVisibilityForExit()
     {
-        if (Interlocked.Exchange(ref _nativeVisibilityRestoredForExit, 1) != 0)
+        if (!_ownsMutex || !_startupLoaded || Interlocked.Exchange(ref _nativeVisibilityRestoredForExit, 1) != 0)
         {
             return;
         }
@@ -999,6 +984,16 @@ public partial class App : Application
                 // Classification remains persisted and will be reconciled next launch.
             }
         }
+        // Persist released claims as well. A user may hide an item themselves
+        // between sessions. Failed restores keep their ownership for retry.
+        try
+        {
+            _stateStore.Save(_state);
+        }
+        catch (Exception e) when (DesktopNativeVisibilityService.IsAccessFailure(e))
+        {
+            // The previous write-ahead checkpoint is still intact.
+        }
     }
 
     private void DesktopCatalog_CatalogChanged(object? sender, EventArgs e)
@@ -1013,6 +1008,8 @@ public partial class App : Application
 
     private void DesktopMarquee_SelectionStarted(object? sender, DesktopMarqueeStartedEventArgs e)
     {
+        _marqueeUpdate?.Abort();
+        foreach (var window in _windows) window.ResetMarqueeBounds();
         _marqueeSelectionBaseline = e.Additive
             ? _state.Folders
                 .SelectMany(folder => folder.Shortcuts)
@@ -1026,27 +1023,38 @@ public partial class App : Application
         }
     }
 
-    private void DesktopMarquee_SelectionChanged(object? sender, DesktopMarqueeEventArgs e) =>
-        ApplyDesktopMarqueeSelection(e.ScreenBounds);
+    private DispatcherOperation? _marqueeUpdate;
+    private Rect _pendingMarquee;
+    private readonly HashSet<string> _intersections = new(StringComparer.OrdinalIgnoreCase);
+
+    private void DesktopMarquee_SelectionChanged(object? sender, DesktopMarqueeEventArgs e)
+    {
+        _pendingMarquee = e.ScreenBounds;
+        if (_marqueeUpdate is { Status: DispatcherOperationStatus.Pending }) return;
+        _marqueeUpdate = Dispatcher.BeginInvoke(() => ApplyDesktopMarqueeSelection(_pendingMarquee),
+            DispatcherPriority.Render);
+    }
 
     private void DesktopMarquee_SelectionCompleted(object? sender, DesktopMarqueeEventArgs e)
     {
+        _marqueeUpdate?.Abort();
         ApplyDesktopMarqueeSelection(e.ScreenBounds);
+        foreach (var window in _windows) window.ResetMarqueeBounds();
         _marqueeSelectionBaseline.Clear();
     }
 
     private void ApplyDesktopMarqueeSelection(Rect screenBounds)
     {
-        var intersections = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        _intersections.Clear();
         foreach (var window in _windows)
         {
-            window.CollectMarqueeIntersections(screenBounds, intersections);
+            window.CollectMarqueeIntersections(screenBounds, _intersections);
         }
 
         foreach (var item in _state.Folders.SelectMany(folder => folder.Shortcuts))
         {
             item.IsSelected = _marqueeSelectionBaseline.Contains(item.DesktopIdentity) ||
-                              intersections.Contains(item.DesktopIdentity);
+                              _intersections.Contains(item.DesktopIdentity);
         }
     }
 

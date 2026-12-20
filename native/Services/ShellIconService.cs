@@ -27,43 +27,65 @@ public sealed class ShellIconService
     private readonly Dictionary<string, LinkedListNode<string>> _cacheNodes = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _cacheOrder = [];
 
-    public ImageSource? GetIcon(string path)
+    private readonly Dictionary<string, TaskCompletionSource<ImageSource?>> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Threading.SemaphoreSlim _slots = new(2);
+    private readonly Func<string, ImageSource?> _extract;
+
+    public ShellIconService() : this(ExtractIcon) { }
+
+    internal ShellIconService(Func<string, ImageSource?> extract) => _extract = extract;
+
+    public Task<ImageSource?> GetIconAsync(string path)
     {
         lock (_cacheLock)
         {
             if (_cache.TryGetValue(path, out var cached))
             {
                 TouchCacheEntry(path);
-                return cached;
+                return Task.FromResult<ImageSource?>(cached);
             }
-        }
+            if (_pending.TryGetValue(path, out var existing)) return existing.Task;
 
-        var extracted = ExtractIcon(path);
-        // Do not cache extraction failures: ConcurrentDictionary does not accept
-        // null values, and a shortcut target can become available later.
-        if (extracted is null)
+            var request = new TaskCompletionSource<ImageSource?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pending.Add(path, request);
+            _ = ExtractAsync(path, request);
+            return request.Task;
+        }
+    }
+
+    private async Task ExtractAsync(string path, TaskCompletionSource<ImageSource?> request)
+    {
+        ImageSource? image = null;
+        await _slots.WaitAsync().ConfigureAwait(false);
+        try
         {
-            return null;
+            image = await Task.Run(() => _extract(path)).ConfigureAwait(false);
         }
-
-        lock (_cacheLock)
+        catch (Exception e) when (e is COMException or IOException or UnauthorizedAccessException or
+            ArgumentException or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
         {
-            if (_cache.TryGetValue(path, out var cached))
-            {
-                TouchCacheEntry(path);
-                return cached;
-            }
-
-            _cache.Add(path, extracted);
-            var node = _cacheOrder.AddLast(path);
-            _cacheNodes.Add(path, node);
-            while (_cache.Count > MaximumCachedIcons && _cacheOrder.First is { } oldest)
-            {
-                RemoveCacheEntry(oldest.Value);
-            }
+            // A transient Shell extraction failure should be retried, never cached.
         }
-
-        return extracted;
+        finally
+        {
+            _slots.Release();
+            lock (_cacheLock)
+            {
+                if (_pending.TryGetValue(path, out var current) && current == request)
+                {
+                    _pending.Remove(path);
+                    if (image is not null)
+                    {
+                        _cache.Add(path, image);
+                        _cacheNodes.Add(path, _cacheOrder.AddLast(path));
+                        while (_cache.Count > MaximumCachedIcons && _cacheOrder.First is { } oldest)
+                            RemoveCacheEntry(oldest.Value);
+                    }
+                }
+                else image = null;
+            }
+            request.TrySetResult(image);
+        }
     }
 
     public void Forget(string path)
@@ -79,7 +101,7 @@ public sealed class ShellIconService
         var retained = activePaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
         lock (_cacheLock)
         {
-            foreach (var cachedPath in _cache.Keys.Where(path => !retained.Contains(path)).ToArray())
+            foreach (var cachedPath in _cache.Keys.Concat(_pending.Keys).Where(path => !retained.Contains(path)).ToArray())
             {
                 RemoveCacheEntry(cachedPath);
             }
@@ -99,6 +121,7 @@ public sealed class ShellIconService
 
     private void RemoveCacheEntry(string path)
     {
+        _pending.Remove(path);
         _cache.Remove(path);
         if (_cacheNodes.Remove(path, out var node))
         {
@@ -110,7 +133,7 @@ public sealed class ShellIconService
     {
         var cleanIconPath = ResolveShortcutTarget(path) ?? path;
         return GetHighResolutionShellImage(cleanIconPath)
-            ?? GetHighResolutionShellImage(path)
+            ?? (cleanIconPath != path ? GetHighResolutionShellImage(path) : null)
             ?? GetFileInfoIcon(cleanIconPath);
     }
 

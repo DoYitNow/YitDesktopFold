@@ -54,6 +54,8 @@ public sealed class DesktopMarqueeSelectionService : IDisposable
         if (code >= 0 && !_disposed)
         {
             var mouseMessage = unchecked((int)message.ToInt64());
+            if (mouseMessage == WmMouseMove && !_tracking)
+                return CallNextHookEx(_hook, code, message, data);
             var information = Marshal.PtrToStructure<LowLevelMouseHookData>(data);
             if (mouseMessage is WmLButtonDown or WmRButtonDown or WmMButtonDown)
             {
@@ -137,7 +139,7 @@ public sealed class DesktopMarqueeSelectionService : IDisposable
             var element = AutomationElement.FromPoint(new Point(point.X, point.Y));
             return element.Current.ControlType != ControlType.ListItem;
         }
-        catch (ElementNotAvailableException)
+        catch (Exception e) when (e is ElementNotAvailableException or COMException or InvalidOperationException)
         {
             return false;
         }

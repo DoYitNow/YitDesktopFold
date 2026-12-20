@@ -12,85 +12,22 @@ namespace YitDesktopFold.Native.Services;
 /// </summary>
 public static class DisplayPlacementService
 {
-    public static bool TryRestorePreferred(Window window, OrganizerFolderState folder)
-    {
-        if (string.IsNullOrWhiteSpace(folder.PreferredMonitorId))
-        {
-            return false;
-        }
-
-        var monitor = EnumerateMonitors().FirstOrDefault(candidate =>
-            string.Equals(candidate.Id, folder.PreferredMonitorId, StringComparison.OrdinalIgnoreCase));
-        var placement = folder.DisplayPlacements.FirstOrDefault(candidate =>
-            string.Equals(candidate.MonitorId, folder.PreferredMonitorId, StringComparison.OrdinalIgnoreCase));
-        if (monitor is null || placement is null)
-        {
-            return false;
-        }
-
-        var handle = new WindowInteropHelper(window).Handle;
-        if (handle == IntPtr.Zero)
-        {
-            return false;
-        }
-
-        var bounds = RestoreBounds(
-            monitor.WorkArea,
-            placement,
-            GetMonitorScale(monitor.Handle),
-            window.MinWidth,
-            window.MinHeight);
-        return SetWindowPos(
-            handle,
-            IntPtr.Zero,
-            bounds.Left,
-            bounds.Top,
-            bounds.Width,
-            bounds.Height,
-            SwpNoZOrder | SwpNoActivate);
-    }
-
-    public static void Capture(Window window, OrganizerFolderState folder)
+    internal static PhysicalRect? Bounds(Window window)
     {
         var handle = new WindowInteropHelper(window).Handle;
-        if (handle == IntPtr.Zero || !GetWindowRect(handle, out var windowBounds))
-        {
-            return;
-        }
-
-        var monitorHandle = MonitorFromWindow(handle, MonitorDefaultToNearest);
-        var monitor = GetMonitor(monitorHandle);
-        if (monitor is null)
-        {
-            return;
-        }
-
-        var placement = CaptureBounds(
-            monitor.WorkArea,
-            windowBounds,
-            GetMonitorScale(monitor.Handle));
-        placement.MonitorId = monitor.Id;
-        var existing = folder.DisplayPlacements.FirstOrDefault(candidate =>
-            string.Equals(candidate.MonitorId, monitor.Id, StringComparison.OrdinalIgnoreCase));
-        if (existing is null)
-        {
-            folder.DisplayPlacements.Add(placement);
-        }
-        else
-        {
-            existing.LeftRatio = placement.LeftRatio;
-            existing.TopRatio = placement.TopRatio;
-            existing.WidthRatio = placement.WidthRatio;
-            existing.HeightRatio = placement.HeightRatio;
-        }
-
-        folder.PreferredMonitorId = monitor.Id;
+        return handle != IntPtr.Zero && GetWindowRect(handle, out var rect) ? rect : null;
     }
 
-    public static bool IsPreferredMonitorAvailable(OrganizerFolderState folder) =>
-        !string.IsNullOrWhiteSpace(folder.PreferredMonitorId) &&
-        EnumerateMonitors().Any(candidate =>
-            string.Equals(candidate.Id, folder.PreferredMonitorId, StringComparison.OrdinalIgnoreCase));
+    internal static IntPtr Monitor(Window window) =>
+        MonitorFromWindow(new WindowInteropHelper(window).Handle, MonitorDefaultToNearest);
+
+    internal static bool Apply(Window window, PhysicalRect bounds)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        return handle != IntPtr.Zero && (Bounds(window) == bounds || SetWindowPos(
+            handle, IntPtr.Zero, bounds.Left, bounds.Top, bounds.Width, bounds.Height,
+            SwpNoZOrder | SwpNoActivate));
+    }
 
     public static OrganizerDisplayPlacementState CaptureBounds(
         PhysicalRect workArea,
@@ -150,9 +87,9 @@ public static class DisplayPlacementService
         denominator <= 0 ? 0 : Math.Clamp(value / denominator, 0, 1);
 
     private static double NormalizeSizeRatio(double value) =>
-        Math.Clamp(double.IsFinite(value) ? value : 0.25, 0.01, 1);
+        Math.Clamp(double.IsFinite(value) ? value : 0.25, 0.00001, 1);
 
-    private static IReadOnlyList<MonitorDescriptor> EnumerateMonitors()
+    internal static IReadOnlyList<MonitorDescriptor> EnumerateMonitors()
     {
         var monitors = new List<MonitorDescriptor>();
         _ = EnumDisplayMonitors(
@@ -189,26 +126,48 @@ public static class DisplayPlacementService
             return null;
         }
 
-        return new MonitorDescriptor(
-            handle,
-            GetStableMonitorId(information.DeviceName),
-            information.Work);
+        var name = information.DeviceName;
+        var legacy = DeviceId(name, 0) ?? name;
+        var devicePath = DeviceId(name, 1); // EDD_GET_DEVICE_INTERFACE_NAME
+        var id = HardwareId(devicePath) ?? devicePath ?? legacy;
+        return new MonitorDescriptor(handle, id, legacy, information.Work, GetMonitorScale(handle),
+            (information.Flags & 1) != 0, devicePath ?? legacy);
     }
 
-    private static string GetStableMonitorId(string displayName)
+    private static string? DeviceId(string displayName, uint flags)
     {
-        var device = new DisplayDevice
+        var device = new DisplayDevice { Size = Marshal.SizeOf<DisplayDevice>() };
+        return EnumDisplayDevices(displayName, 0, ref device, flags) &&
+               !string.IsNullOrWhiteSpace(device.DeviceId) ? device.DeviceId : null;
+    }
+
+    private static string? HardwareId(string? path)
+    {
+        // Device instances can change with a dock/port. Use the EDID serial
+        // when present, keeping the interface path for missing/duplicate IDs.
+        var parts = path?.Split('#');
+        if (parts is not { Length: 4 } || !parts[0].EndsWith("DISPLAY", StringComparison.OrdinalIgnoreCase))
+            return null;
+        try
         {
-            Size = Marshal.SizeOf<DisplayDevice>(),
-            DeviceName = string.Empty,
-            DeviceString = string.Empty,
-            DeviceId = string.Empty,
-            DeviceKey = string.Empty,
-        };
-        return EnumDisplayDevices(displayName, 0, ref device, 0) &&
-               !string.IsNullOrWhiteSpace(device.DeviceId)
-            ? device.DeviceId
-            : displayName;
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                $@"SYSTEM\CurrentControlSet\Enum\DISPLAY\{parts[1]}\{parts[2]}\Device Parameters");
+            if (key?.GetValue("EDID") is not byte[] { Length: >= 128 } bytes) return null;
+            var serial = BitConverter.ToUInt32(bytes, 12);
+            if (serial is not (0 or uint.MaxValue)) return $"EDID:{parts[1]}:{serial:X8}";
+            for (var i = 54; i <= 108; i += 18)
+            {
+                if (bytes[i] != 0 || bytes[i+1] != 0 || bytes[i+2] != 0 || bytes[i+3] != 0xff) continue;
+                var text = System.Text.Encoding.ASCII.GetString(bytes, i + 5, 13).Trim('\0','\r','\n',' ');
+                if (text.Length > 0 && text.Any(c => c != '0') && text.All(char.IsAsciiLetterOrDigit))
+                    return $"EDID:{parts[1]}:{text}";
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            // Registry access can be unavailable in locked-down profiles.
+        }
+        return null;
     }
 
     private static double GetMonitorScale(IntPtr monitor)
@@ -236,7 +195,8 @@ public static class DisplayPlacementService
         public int Height => Bottom - Top;
     }
 
-    private sealed record MonitorDescriptor(IntPtr Handle, string Id, PhysicalRect WorkArea);
+    internal sealed record MonitorDescriptor(IntPtr Handle, string Id, string LegacyId,
+        PhysicalRect WorkArea, double Scale, bool Primary, string InterfacePath);
 
     private const uint MonitorDefaultToNearest = 2;
     private const uint SwpNoZOrder = 0x0004;

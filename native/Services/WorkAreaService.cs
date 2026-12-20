@@ -33,13 +33,16 @@ public static class WorkAreaService
         return new Rect(topLeft, bottomRight);
     }
 
-    public static void ClampToWorkArea(Window window)
+    public static void ClampToWorkArea(Window window, bool preserveSize = false)
     {
         var workArea = GetCurrentWorkArea(window);
-        var maximumWidth = Math.Max(window.MinWidth, workArea.Width - EdgeGap * 2);
-        var maximumHeight = Math.Max(window.MinHeight, workArea.Height - EdgeGap * 2);
-        window.Width = Math.Clamp(window.Width, window.MinWidth, maximumWidth);
-        window.Height = Math.Clamp(window.Height, window.MinHeight, maximumHeight);
+        if (!preserveSize)
+        {
+            var maximumWidth = Math.Max(window.MinWidth, workArea.Width - EdgeGap * 2);
+            var maximumHeight = Math.Max(window.MinHeight, workArea.Height - EdgeGap * 2);
+            window.Width = Math.Clamp(window.Width, window.MinWidth, maximumWidth);
+            window.Height = Math.Clamp(window.Height, window.MinHeight, maximumHeight);
+        }
         window.Left = Math.Clamp(
             window.Left,
             workArea.Left + EdgeGap,

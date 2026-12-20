@@ -8,7 +8,7 @@ $projectPath = Join-Path $repoRoot "native\YitDesktopFold.Native.csproj"
 $publishDirectory = [System.IO.Path]::GetFullPath((Join-Path $repoRoot "artifacts\publish\win-x64"))
 $installerScript = Join-Path $repoRoot "installer\YitDesktopFold.iss"
 $releaseDirectory = Join-Path $repoRoot "release"
-$installerPath = Join-Path $releaseDirectory "YitDesktopFold-Setup-0.1.1-win-x64.exe"
+$installerPath = Join-Path $releaseDirectory "YitDesktopFold-Setup-0.1.2-win-x64.exe"
 
 if (-not $publishDirectory.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Publish directory resolved outside the repository."
@@ -31,6 +31,8 @@ dotnet publish $projectPath `
     -p:DebugType=None `
     -p:DebugSymbols=false
 
+if ($LASTEXITCODE -ne 0) { throw "Native publish failed." }
+
 $iscc = Get-Command "iscc.exe" -ErrorAction SilentlyContinue
 if ($null -eq $iscc) {
     $userInstall = Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
@@ -46,6 +48,7 @@ else {
 }
 
 & $isccPath $installerScript
+if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed." }
 if (-not (Test-Path -LiteralPath $installerPath)) {
     throw "Installer output was not created: $installerPath"
 }

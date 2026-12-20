@@ -63,9 +63,7 @@ public sealed class DesktopZOrderHost : IDisposable
         _dispatcher = window.Dispatcher;
     }
 
-    public event EventHandler? WorkAreaChanged;
-
-    public event EventHandler? DisplayConfigurationChanged;
+    public event Action<bool>? DisplayConfigurationChanged;
 
     public void Attach()
     {
@@ -83,10 +81,10 @@ public sealed class DesktopZOrderHost : IDisposable
         ApplyExtendedStyle();
         ApplyDwmAppearance();
         ForegroundCoordinator.Register(this);
-        ForegroundCoordinator.RefreshAll();
+        RefreshZOrder();
     }
 
-    public void RefreshZOrder() => ForegroundCoordinator.RefreshAll();
+    public void RefreshZOrder() => ForegroundCoordinator.QueueRefresh();
 
     /// <summary>
     /// Temporarily permits activation for an explicit keyboard interaction, such as
@@ -323,10 +321,10 @@ public sealed class DesktopZOrderHost : IDisposable
                 ApplyDwmAppearance();
             }
 
-            WorkAreaChanged?.Invoke(this, EventArgs.Empty);
-            if (message == WmDisplayChange)
+            // SPI_SETWORKAREA, a topology change, or a per-monitor DPI change.
+            if (message != WmSettingChange || wParam.ToInt64() == 0x002F)
             {
-                DisplayConfigurationChanged?.Invoke(this, EventArgs.Empty);
+                DisplayConfigurationChanged?.Invoke(message == WmDisplayChange);
             }
         }
 
@@ -425,8 +423,21 @@ public sealed class DesktopZOrderHost : IDisposable
                 _desktopStateSensor?.Dispose();
                 _desktopStateSensor = null;
                 _showDesktop = false;
+                _refresh?.Abort();
+                _refresh = null;
                 _dispatcher = null;
             }
+        }
+
+        private static DispatcherOperation? _refresh;
+        public static void QueueRefresh()
+        {
+            if (_dispatcher is null || _refresh is { Status: DispatcherOperationStatus.Pending }) return;
+            _refresh = _dispatcher.BeginInvoke(() =>
+            {
+                _refresh = null;
+                if (_dispatcher is not null) RefreshAll();
+            }, DispatcherPriority.Render);
         }
 
         public static void RefreshAll() => RefreshAll(GetForegroundWindow());

@@ -31,20 +31,19 @@ public static class LegacyDesktopMigration
                 }
 
                 transaction.Capture(item);
-                var existingDesktopPath = ResolveExistingOriginal(item);
-                if (existingDesktopPath is not null)
+                // A re-created original can contain unrelated data. Keep both
+                // files, and only ever move a source from legacy storage.
+                var inStorage = AppPaths.IsUnderLegacyManagedDirectory(item.LaunchPath);
+                var sourceExists = File.Exists(item.LaunchPath) || Directory.Exists(item.LaunchPath);
+                if (!inStorage || !sourceExists)
                 {
-                    if (File.Exists(item.LaunchPath) && AppPaths.IsUnderLegacyManagedDirectory(item.LaunchPath))
+                    var existing = sourceExists && AppPaths.IsDirectDesktopItem(item.LaunchPath)
+                        ? item.LaunchPath
+                        : ResolveExistingOriginal(item);
+                    if (existing is not null)
                     {
-                        transaction.RecordCleanup(item.LaunchPath);
+                        UpdateReference(item, existing);
                     }
-
-                    UpdateReference(item, existingDesktopPath);
-                    continue;
-                }
-
-                if (!File.Exists(item.LaunchPath) && !Directory.Exists(item.LaunchPath))
-                {
                     continue;
                 }
 
@@ -174,7 +173,6 @@ public static class LegacyDesktopMigration
 public sealed class LegacyDesktopMigrationTransaction
 {
     private readonly List<(string Source, string Destination)> _moves = [];
-    private readonly List<string> _cleanupPaths = [];
     private readonly List<ItemSnapshot> _snapshots = [];
     private bool _completed;
 
@@ -189,27 +187,7 @@ public sealed class LegacyDesktopMigrationTransaction
 
     internal void RecordMove(string source, string destination) => _moves.Add((source, destination));
 
-    internal void RecordCleanup(string path) => _cleanupPaths.Add(path);
-
-    public void Commit()
-    {
-        foreach (var path in _cleanupPaths)
-        {
-            try
-            {
-                if (File.Exists(path) && AppPaths.IsUnderLegacyManagedDirectory(path))
-                {
-                    File.Delete(path);
-                }
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                // State no longer references this legacy duplicate; leaving it is safe.
-            }
-        }
-
-        _completed = true;
-    }
+    public void Commit() => _completed = true;
 
     public void Rollback()
     {

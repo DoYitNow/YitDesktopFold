@@ -15,25 +15,70 @@ public sealed class DesktopNativeVisibilityService
     private const uint ShcnfPathW = 0x0005;
     private const uint ShcnfFlushNoWait = 0x2000;
 
-    public bool Synchronize(OrganizerAppState state)
+    // Nothing in Explorer is changed until all new claims are durable.
+    internal int Synchronize(IEnumerable<ShortcutItem> items, Action checkpoint, bool metadataChanged)
     {
+        var prepared = new List<(ShortcutItem Item, bool NewClaim)>();
+        var failed = 0;
+        foreach (var item in items)
+        {
+            var wasManaged = item.NativeVisibilityManaged;
+            try
+            {
+                if (PrepareHideAssignedItem(item))
+                {
+                    prepared.Add((item, !wasManaged && item.NativeVisibilityManaged));
+                    continue;
+                }
+            }
+            catch (Exception e) when (IsAccessFailure(e)) { }
+            failed++;
+        }
+
+        try
+        {
+            if (metadataChanged || prepared.Any(p => p.NewClaim))
+            {
+                checkpoint();
+            }
+        }
+        catch
+        {
+            foreach (var (item, newClaim) in prepared)
+            {
+                if (newClaim) ReleaseClaim(item);
+            }
+            throw;
+        }
+
         var changed = false;
-        foreach (var item in state.Folders.SelectMany(folder => folder.Shortcuts))
+        foreach (var (item, newClaim) in prepared)
         {
             try
             {
-                var wasManaged = item.NativeVisibilityManaged;
-                HideAssignedItem(item);
-                changed |= wasManaged != item.NativeVisibilityManaged;
+                if (ApplyPreparedHideAssignedItem(item)) continue;
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            catch (Exception e) when (IsAccessFailure(e)) { }
+
+            failed++;
+            if (newClaim)
             {
-                // Public Desktop policy can prevent selective suppression.
+                ReleaseClaim(item);
+                changed = true;
             }
         }
-
-        return changed;
+        if (changed) checkpoint();
+        return failed;
     }
+
+    private static void ReleaseClaim(ShortcutItem item)
+    {
+        item.NativeVisibilityManaged = false;
+        item.NativeShellVisibilityRestoreValue = null;
+    }
+
+    internal static bool IsAccessFailure(Exception e) =>
+        e is IOException or UnauthorizedAccessException or SecurityException;
 
     public bool HideAssignedItem(ShortcutItem item)
     {
@@ -71,12 +116,8 @@ public sealed class DesktopNativeVisibilityService
             return DesktopShellItemService.PrepareHideAssignedItem(item);
         }
 
-        if (!File.Exists(item.LaunchPath) && !Directory.Exists(item.LaunchPath))
-        {
-            return false;
-        }
-
-        var attributes = File.GetAttributes(item.LaunchPath);
+        using var handle = DesktopItemIdentityService.OpenVerified(item.LaunchPath, item.DesktopIdentity, writable: false);
+        var attributes = File.GetAttributes(handle);
         if ((attributes & FileAttributes.Hidden) != 0)
         {
             return true;
@@ -93,20 +134,12 @@ public sealed class DesktopNativeVisibilityService
             return DesktopShellItemService.ApplyPreparedHideAssignedItem(item);
         }
 
-        if (!File.Exists(item.LaunchPath) && !Directory.Exists(item.LaunchPath))
-        {
-            return false;
-        }
-
-        var attributes = File.GetAttributes(item.LaunchPath);
-        if (!item.NativeVisibilityManaged)
-        {
-            return (attributes & FileAttributes.Hidden) != 0;
-        }
-
+        if (!item.NativeVisibilityManaged) return true;
+        using var handle = DesktopItemIdentityService.OpenVerified(item.LaunchPath, item.DesktopIdentity, writable: true);
+        var attributes = File.GetAttributes(handle);
         if ((attributes & FileAttributes.Hidden) == 0)
         {
-            File.SetAttributes(item.LaunchPath, attributes | FileAttributes.Hidden);
+            File.SetAttributes(handle, attributes | FileAttributes.Hidden);
             NotifyShellAttributesChanged(item.LaunchPath);
         }
 
@@ -126,14 +159,14 @@ public sealed class DesktopNativeVisibilityService
             return;
         }
 
-        if (File.Exists(item.LaunchPath) || Directory.Exists(item.LaunchPath))
+        using var handle = DesktopItemIdentityService.OpenVerified(item.LaunchPath, item.DesktopIdentity, writable: true);
+        var attributes = File.GetAttributes(handle);
+        if ((attributes & FileAttributes.Hidden) != 0)
         {
-            var attributes = File.GetAttributes(item.LaunchPath);
-            File.SetAttributes(item.LaunchPath, attributes & ~FileAttributes.Hidden);
+            File.SetAttributes(handle, attributes & ~FileAttributes.Hidden);
             NotifyShellAttributesChanged(item.LaunchPath);
         }
-
-        item.NativeVisibilityManaged = false;
+        ReleaseClaim(item);
     }
 
     private static void NotifyShellAttributesChanged(string path) =>

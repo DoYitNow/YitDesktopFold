@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Security;
@@ -57,7 +56,10 @@ public partial class MainWindow : Window
     private bool _previewShowIconNames;
     private bool _previewIconsOnly;
     private OrganizerIconLayoutMode _previewIconLayoutMode;
-    private bool _suppressPlacementSave;
+    internal bool IsEditingBounds { get; private set; }
+    private DisplayPlacementService.PhysicalRect? _resizeOrigin;
+    private int _resizeRevision;
+    private int _iconLoadGeneration;
     private bool _allowPermanentClose;
     private bool _dialogOpen;
     private bool _isOrganizerHidden;
@@ -78,8 +80,6 @@ public partial class MainWindow : Window
     private IDataObject? _cachedDesktopDropData;
     private string[] _cachedDesktopDropPaths = [];
     private bool _suppressNextShortcutClick;
-    private bool _synchronizingItems;
-    private bool _placementFallbackActive;
     private ContextMenu? _openShortcutContextMenu;
     private Point? _shortcutContextMenuAnchorScreen;
     private Color _cachedContrastForeground;
@@ -101,7 +101,6 @@ public partial class MainWindow : Window
         MinWidth = OrganizerLayoutMetrics.GetMinimumWidth(IconLayoutMode);
 
         Items = new ObservableCollection<ShortcutItem>(_folderState.Shortcuts);
-        Items.CollectionChanged += Items_CollectionChanged;
         DataContext = this;
 
         Width = Math.Max(MinWidth, _folderState.Width);
@@ -113,8 +112,9 @@ public partial class MainWindow : Window
         Top = _folderState.Top ?? defaultWorkArea.Top + DefaultTopGap;
 
         UpdateFolderNamePresentation(animate: false);
-        LocationChanged += (_, _) => QueueSave();
-        SizeChanged += (_, _) => QueueSave();
+        LocationChanged += (_, _) => _marqueeBounds = null;
+        SizeChanged += (_, _) => _marqueeBounds = null;
+        ShortcutScroller.ScrollChanged += (_, _) => _marqueeBounds = null;
         Deactivated += (_, _) => ExitKeyboardMode(restorePreviousForeground: false);
     }
 
@@ -126,45 +126,49 @@ public partial class MainWindow : Window
 
     public void SynchronizeItemsFromState()
     {
-        _synchronizingItems = true;
-        try
+        var incoming = _folderState.Shortcuts;
+        if (!Items.SequenceEqual(incoming))
         {
-            Items.Clear();
-            foreach (var item in _folderState.Shortcuts)
+            for (var i = 0; i < incoming.Count; i++)
             {
-                Items.Add(item);
+                if (i < Items.Count && Items[i] == incoming[i]) continue;
+                var from = Items.IndexOf(incoming[i]);
+                if (from >= 0) Items.Move(from, i);
+                else Items.Insert(i, incoming[i]);
             }
+            while (Items.Count > incoming.Count) Items.RemoveAt(Items.Count - 1);
         }
-        finally
-        {
-            _synchronizingItems = false;
-        }
-
-        _ = LoadMissingIconsAsync(Items);
+        _marqueeBounds = null;
+        _ = LoadMissingIconsAsync();
     }
+
+    private List<(ShortcutItem Item, Rect Bounds)>? _marqueeBounds;
+
+    internal void ResetMarqueeBounds() => _marqueeBounds = null;
+
+    internal static Rect VisibleItemBounds(Rect viewport, Rect item) =>
+        Rect.Intersect(viewport, item);
 
     public void CollectMarqueeIntersections(Rect screenBounds, ISet<string> intersections)
     {
-        if (!IsVisible || _isOrganizerHidden)
+        if (!IsVisible || _isOrganizerHidden || !ShortcutScroller.IsVisible) return;
+        if (_marqueeBounds is null)
         {
-            return;
+            _marqueeBounds = [];
+            var viewport = new Rect(ShortcutScroller.PointToScreen(new Point()),
+                ShortcutScroller.PointToScreen(new Point(ShortcutScroller.ActualWidth, ShortcutScroller.ActualHeight)));
+            foreach (var item in Items)
+            {
+                if (ShortcutItems.ItemContainerGenerator.ContainerFromItem(item) is not FrameworkElement container ||
+                    !container.IsVisible || container.ActualWidth <= 0 || container.ActualHeight <= 0) continue;
+                var clipped = VisibleItemBounds(viewport, new Rect(container.PointToScreen(new Point()),
+                    container.PointToScreen(new Point(container.ActualWidth, container.ActualHeight))));
+                if (clipped.Width > 0 && clipped.Height > 0) _marqueeBounds.Add((item, clipped));
+            }
         }
-
-        foreach (var item in Items)
+        foreach (var (item, bounds) in _marqueeBounds)
         {
-            if (ShortcutItems.ItemContainerGenerator.ContainerFromItem(item) is not FrameworkElement container ||
-                !container.IsVisible || container.ActualWidth <= 0 || container.ActualHeight <= 0)
-            {
-                continue;
-            }
-
-            var topLeft = container.PointToScreen(new Point(0, 0));
-            var bottomRight = container.PointToScreen(new Point(container.ActualWidth, container.ActualHeight));
-            var itemBounds = new Rect(topLeft, bottomRight);
-            if (screenBounds.IntersectsWith(itemBounds))
-            {
-                intersections.Add(item.DesktopIdentity);
-            }
+            if (screenBounds.IntersectsWith(bounds)) intersections.Add(item.DesktopIdentity);
         }
     }
 
@@ -265,45 +269,44 @@ public partial class MainWindow : Window
 
     private void Window_SourceInitialized(object? sender, EventArgs e)
     {
-        var restoredPreferredPlacement = DisplayPlacementService.TryRestorePreferred(this, _folderState);
-        _placementFallbackActive = !restoredPreferredPlacement &&
-                                   !string.IsNullOrWhiteSpace(_folderState.PreferredMonitorId);
+        AppHost.InitializePlacement(this);
         _desktopHost = new DesktopZOrderHost(this);
-        _desktopHost.WorkAreaChanged += DesktopHost_WorkAreaChanged;
-        _desktopHost.DisplayConfigurationChanged += DesktopHost_DisplayConfigurationChanged;
+        _desktopHost.DisplayConfigurationChanged += AppHost.QueueDisplayRestore;
         _desktopHost.Attach();
         ApplyAppearance(_currentAppearance, animate: false);
     }
 
-    private void DesktopHost_WorkAreaChanged(object? sender, EventArgs e) =>
-        Dispatcher.BeginInvoke(EnsureVisible, DispatcherPriority.Background);
-
-    private void DesktopHost_DisplayConfigurationChanged(object? sender, EventArgs e) =>
-        Dispatcher.BeginInvoke(RestoreDisplayPlacement, DispatcherPriority.Background);
-
-    private void RestoreDisplayPlacement()
+    internal void RestorePlacement(DisplayPlacementService.PhysicalRect? bounds)
     {
-        _suppressPlacementSave = true;
-        try
+        _boundsAnimationVersion++;
+        _marqueeBounds = null;
+        _cachedContrastValid = false;
+        if (bounds is not { } target || !DisplayPlacementService.Apply(this, target))
         {
-            var restored = DisplayPlacementService.TryRestorePreferred(this, _folderState);
-            _placementFallbackActive = !restored &&
-                                       !string.IsNullOrWhiteSpace(_folderState.PreferredMonitorId);
-            WorkAreaService.ClampToWorkArea(this);
+            EnsureVisible();
+            return;
         }
-        finally
-        {
-            _suppressPlacementSave = false;
-        }
-
+        // WPF may substitute the suggested rectangle on a cross-DPI move.
+        // Reassert the requested physical bounds once at the destination DPI.
+        if (DisplayPlacementService.Bounds(this) != target) DisplayPlacementService.Apply(this, target);
         _desktopHost?.RefreshZOrder();
+        UpdateContentForeground(_currentAppearance.BackgroundOpacity,
+            _currentAppearance.BackgroundTone is OrganizerBackgroundTone.Light);
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        EnsureVisible();
+        if (_folderState.DisplayPlacements.Count == 0 && _folderState.Layouts.Count == 0)
+        {
+            EnsureVisible();
+            AppHost.CommitPlacement(this);
+        }
+        else
+        {
+            _desktopHost?.RefreshZOrder();
+        }
         PlayEntranceAnimation();
-        await LoadMissingIconsAsync(Items);
+        await LoadMissingIconsAsync();
     }
 
     private void PlayEntranceAnimation()
@@ -326,36 +329,25 @@ public partial class MainWindow : Window
             HandoffBehavior.SnapshotAndReplace);
     }
 
-    private void EnsureVisible()
+    private void EnsureVisible(bool preserveSize = false)
     {
-        _suppressPlacementSave = true;
-        try
-        {
-            WorkAreaService.ClampToWorkArea(this);
-        }
-        finally
-        {
-            _suppressPlacementSave = false;
-        }
-
-        QueueSave();
+        WorkAreaService.ClampToWorkArea(this, preserveSize);
         _desktopHost?.RefreshZOrder();
         UpdateContentForeground(
             Math.Clamp(_currentAppearance.BackgroundOpacity, 0, 1),
             _currentAppearance.BackgroundTone is OrganizerBackgroundTone.Light);
     }
 
-    private async Task LoadMissingIconsAsync(IEnumerable<ShortcutItem> items)
+    private async Task LoadMissingIconsAsync()
     {
-        foreach (var item in items.Where(item => item.Icon is null).ToArray())
+        if (!IsVisible || _isClosed) return;
+        var generation = ++_iconLoadGeneration;
+        foreach (var item in Items.Where(i => i.Icon is null).ToArray())
         {
-            var icon = await Task.Run(() => _iconService.GetIcon(item.LaunchPath));
-            if (_isClosed)
-            {
-                return;
-            }
-
-            item.Icon = icon;
+            var path = item.LaunchPath;
+            var icon = await _iconService.GetIconAsync(path);
+            if (_isClosed || generation != _iconLoadGeneration) return;
+            if (item.LaunchPath == path && Items.Contains(item)) item.Icon = icon;
         }
     }
 
@@ -373,51 +365,60 @@ public partial class MainWindow : Window
         }
 
         e.Handled = true;
-        _boundsAnimationVersion++;
+        var start = DisplayPlacementService.Bounds(this);
+        var revision = AppHost.DisplayRevision;
+        var version = ++_boundsAnimationVersion;
+        IsEditingBounds = true;
         try
         {
             DragMove();
+            if (_isClosed || revision != AppHost.DisplayRevision || version != _boundsAnimationVersion ||
+                DisplayPlacementService.Bounds(this) == start) return;
+            if (!await ApplyMagneticSnapAsync() || revision != AppHost.DisplayRevision) return;
+            EnsureVisible(preserveSize: true);
+            if (DisplayPlacementService.Bounds(this) != start) MarkPlacementUserChanged();
         }
         catch (InvalidOperationException)
         {
-            return;
+            // Windows can terminate a modal move as capture changes.
         }
-
-        await ApplyMagneticSnapAsync();
-        EnsureVisible();
-        MarkPlacementUserChanged();
-        TrySaveState(showError: false);
+        finally
+        {
+            if (version == _boundsAnimationVersion) IsEditingBounds = false;
+        }
     }
 
-    private async Task ApplyMagneticSnapAsync()
+    private async Task<bool> ApplyMagneticSnapAsync()
     {
         if (!_currentAppearance.MagneticSnapEnabled)
         {
-            return;
+            return true;
         }
 
         var movingBounds = new Rect(Left, Top, ActualWidth, ActualHeight);
+        var monitor = DisplayPlacementService.Monitor(this);
         var nearbyBounds = AppHost.OrganizerWindows
-            .Where(window => !ReferenceEquals(window, this) && window.IsVisible)
+            .Where(window => !ReferenceEquals(window, this) && window.IsVisible &&
+                DisplayPlacementService.Monitor(window) == monitor)
             .Select(window => new Rect(window.Left, window.Top, window.ActualWidth, window.ActualHeight))
             .ToArray();
         if (nearbyBounds.Length == 0)
         {
-            return;
+            return true;
         }
 
         var result = MagneticSnapService.Snap(movingBounds, nearbyBounds);
         if (!result.SnappedX && !result.SnappedY)
         {
-            return;
+            return true;
         }
 
-        await AnimateWindowBoundsAsync(result.Bounds);
+        return await AnimateWindowBoundsAsync(result.Bounds);
     }
 
-    private async Task AnimateWindowBoundsAsync(Rect target)
+    private async Task<bool> AnimateWindowBoundsAsync(Rect target)
     {
-        var animationVersion = ++_boundsAnimationVersion;
+        var animationVersion = _boundsAnimationVersion;
         target.Width = Math.Max(MinWidth, target.Width);
         target.Height = Math.Max(MinHeight, target.Height);
         var start = new Rect(Left, Top, ActualWidth, ActualHeight);
@@ -431,7 +432,7 @@ public partial class MainWindow : Window
             Top = target.Y;
             Width = target.Width;
             Height = target.Height;
-            return;
+            return true;
         }
 
         var completion = new TaskCompletionSource<bool>();
@@ -464,7 +465,7 @@ public partial class MainWindow : Window
             completion.TrySetResult(true);
         };
         timer.Start();
-        await completion.Task;
+        return await completion.Task;
     }
 
     private static bool IsInteractiveElement(DependencyObject? element)
@@ -718,11 +719,16 @@ public partial class MainWindow : Window
         }
 
         _boundsAnimationVersion++;
+        IsEditingBounds = true;
+        _resizeOrigin = DisplayPlacementService.Bounds(this);
+        _resizeRevision = AppHost.DisplayRevision;
         _rawResizeWidth = ActualWidth;
         _rawResizeHeight = ActualHeight;
+        var monitor = DisplayPlacementService.Monitor(this);
         _resizeSnapTargets = _currentAppearance.MagneticSnapEnabled
             ? AppHost.OrganizerWindows
-                .Where(window => !ReferenceEquals(window, this) && window.IsVisible)
+                .Where(window => !ReferenceEquals(window, this) && window.IsVisible &&
+                    DisplayPlacementService.Monitor(window) == monitor)
                 .Select(window => new Rect(window.Left, window.Top, window.ActualWidth, window.ActualHeight))
                 .ToArray()
             : [];
@@ -747,46 +753,58 @@ public partial class MainWindow : Window
 
     private async void ResizeThumb_DragCompleted(object sender, DragCompletedEventArgs e)
     {
-        if (_dialogOpen)
-        {
-            return;
-        }
-
+        var version = _boundsAnimationVersion;
+        var origin = _resizeOrigin;
+        _resizeOrigin = null;
         var snapTargets = _resizeSnapTargets;
         _resizeSnapTargets = [];
-        if (!e.Canceled && _currentAppearance.MagneticSnapEnabled && snapTargets.Length > 0)
+        try
         {
-            var workArea = WorkAreaService.GetCurrentWorkArea(this);
-            var maximumWidth = Math.Max(MinWidth, workArea.Right - Left - WorkAreaService.EdgeGap);
-            var maximumHeight = Math.Max(MinHeight, workArea.Bottom - Top - WorkAreaService.EdgeGap);
-            var sizeSnap = MagneticSnapService.SnapSizeToNearbyNeighbor(
-                new Rect(Left, Top, ActualWidth, ActualHeight),
-                snapTargets);
-            var targetWidth = sizeSnap.SnappedWidth &&
-                              sizeSnap.Size.Width >= MinWidth &&
-                              sizeSnap.Size.Width <= maximumWidth
-                ? sizeSnap.Size.Width
-                : ActualWidth;
-            var targetHeight = sizeSnap.SnappedHeight &&
-                               sizeSnap.Size.Height >= MinHeight &&
-                               sizeSnap.Size.Height <= maximumHeight
-                ? sizeSnap.Size.Height
-                : ActualHeight;
-            if (Math.Abs(targetWidth - ActualWidth) >= 0.5 ||
-                Math.Abs(targetHeight - ActualHeight) >= 0.5)
+            if (_isClosed || origin is null || _resizeRevision != AppHost.DisplayRevision) return;
+            if (e.Canceled || _dialogOpen)
             {
-                await AnimateWindowBoundsAsync(new Rect(
-                    Left,
-                    Top,
-                    targetWidth,
-                    targetHeight));
+                DisplayPlacementService.Apply(this, origin.Value);
+                return;
             }
-        }
+            if (DisplayPlacementService.Bounds(this) == origin) return;
+            if (_currentAppearance.MagneticSnapEnabled && snapTargets.Length > 0)
+            {
+                var workArea = WorkAreaService.GetCurrentWorkArea(this);
+                var maximumWidth = Math.Max(MinWidth, workArea.Right - Left - WorkAreaService.EdgeGap);
+                var maximumHeight = Math.Max(MinHeight, workArea.Bottom - Top - WorkAreaService.EdgeGap);
+                var sizeSnap = MagneticSnapService.SnapSizeToNearbyNeighbor(
+                    new Rect(Left, Top, ActualWidth, ActualHeight),
+                    snapTargets);
+                var targetWidth = sizeSnap.SnappedWidth &&
+                                  sizeSnap.Size.Width >= MinWidth &&
+                                  sizeSnap.Size.Width <= maximumWidth
+                    ? sizeSnap.Size.Width
+                    : ActualWidth;
+                var targetHeight = sizeSnap.SnappedHeight &&
+                                   sizeSnap.Size.Height >= MinHeight &&
+                                   sizeSnap.Size.Height <= maximumHeight
+                    ? sizeSnap.Size.Height
+                    : ActualHeight;
+                if (Math.Abs(targetWidth - ActualWidth) >= 0.5 ||
+                    Math.Abs(targetHeight - ActualHeight) >= 0.5)
+                {
+                    if (!await AnimateWindowBoundsAsync(new Rect(
+                        Left,
+                        Top,
+                        targetWidth,
+                        targetHeight))) return;
+                }
+            }
 
-        EnsureVisible();
-        MarkPlacementUserChanged();
-        TrySaveState(showError: false);
-        LiveStatus.Text = $"整理块尺寸：宽 {Math.Round(Width)}，高 {Math.Round(Height)}";
+            if (_resizeRevision != AppHost.DisplayRevision) return;
+            EnsureVisible();
+            if (DisplayPlacementService.Bounds(this) != origin) MarkPlacementUserChanged();
+            LiveStatus.Text = $"整理块尺寸：宽 {Math.Round(Width)}，高 {Math.Round(Height)}";
+        }
+        finally
+        {
+            if (version == _boundsAnimationVersion) IsEditingBounds = false;
+        }
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -832,6 +850,7 @@ public partial class MainWindow : Window
 
     private void MoveWithKeyboard(Vector direction)
     {
+        var origin = DisplayPlacementService.Bounds(this);
         var workArea = WorkAreaService.GetCurrentWorkArea(this);
         Left = Math.Clamp(
             Left + direction.X * 8,
@@ -841,9 +860,8 @@ public partial class MainWindow : Window
             Top + direction.Y * 8,
             workArea.Top + WorkAreaService.EdgeGap,
             Math.Max(workArea.Top + WorkAreaService.EdgeGap, workArea.Bottom - Height - WorkAreaService.EdgeGap));
-        MarkPlacementUserChanged();
+        if (DisplayPlacementService.Bounds(this) != origin) MarkPlacementUserChanged();
         LiveStatus.Text = $"整理块位置：横向 {Math.Round(Left)}，纵向 {Math.Round(Top)}";
-        QueueSave();
     }
 
     public void EnterKeyboardMode()
@@ -917,65 +935,17 @@ public partial class MainWindow : Window
 
     private void ResizeWithKeyboard(Vector direction)
     {
+        var origin = DisplayPlacementService.Bounds(this);
         var workArea = WorkAreaService.GetCurrentWorkArea(this);
         var maximumWidth = Math.Max(MinWidth, workArea.Right - Left - WorkAreaService.EdgeGap);
         var maximumHeight = Math.Max(MinHeight, workArea.Bottom - Top - WorkAreaService.EdgeGap);
         Width = Math.Clamp(Width + direction.X * 16, MinWidth, maximumWidth);
         Height = Math.Clamp(Height + direction.Y * 16, MinHeight, maximumHeight);
-        MarkPlacementUserChanged();
+        if (DisplayPlacementService.Bounds(this) != origin) MarkPlacementUserChanged();
         LiveStatus.Text = $"整理块尺寸：宽 {Math.Round(Width)}，高 {Math.Round(Height)}";
-        QueueSave();
     }
 
-    private void Items_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
-    {
-        if (_synchronizingItems)
-        {
-            return;
-        }
-
-        _folderState.Shortcuts = Items.ToList();
-        QueueSave();
-    }
-
-    private void QueueSave()
-    {
-        if (_suppressPlacementSave || !IsLoaded)
-        {
-            return;
-        }
-
-        AppHost.QueueSave();
-    }
-
-    public void CaptureState()
-    {
-        _folderState.Left = Left;
-        _folderState.Top = Top;
-        _folderState.Width = Width;
-        _folderState.Height = Height;
-        if (!_placementFallbackActive)
-        {
-            DisplayPlacementService.Capture(this, _folderState);
-        }
-        _folderState.Shortcuts = Items.ToList();
-    }
-
-    private void MarkPlacementUserChanged() => _placementFallbackActive = false;
-
-    private bool TrySaveState(bool showError) => TrySaveState(showError, out _);
-
-    private bool TrySaveState(bool showError, out string? error)
-    {
-        CaptureState();
-        var saved = AppHost.TrySaveAll(out error);
-        if (!saved && showError)
-        {
-            ShowSaveFailure(error);
-        }
-
-        return saved;
-    }
+    private void MarkPlacementUserChanged() => AppHost.CommitPlacement(this);
 
     public void ShowSaveFailure(string? error)
     {
@@ -1405,7 +1375,7 @@ public partial class MainWindow : Window
             item.Icon = null;
             _iconService.Forget(item.LaunchPath);
             await Task.Delay(160);
-            await LoadMissingIconsAsync([item]);
+            await LoadMissingIconsAsync();
             ShowToast("回收站已清空");
             return;
         }
@@ -1489,13 +1459,14 @@ public partial class MainWindow : Window
                 File.Move(sourcePath, destinationPath);
             }
 
+            _iconService.Forget(item.LaunchPath);
             item.LaunchPath = destinationPath;
             item.DesktopIdentity = DesktopItemIdentityService.GetIdentity(destinationPath);
             item.Name = isDirectory
                 ? new DirectoryInfo(destinationPath).Name
                 : Path.GetFileNameWithoutExtension(destinationPath);
-            _ = LoadMissingIconsAsync([item]);
-            TrySaveState(showError: false);
+            _ = LoadMissingIconsAsync();
+            if (!AppHost.TrySaveAll(out var error)) ShowSaveFailure(error);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -1810,6 +1781,9 @@ public partial class MainWindow : Window
         }
 
         _isOrganizerHidden = true;
+        _iconLoadGeneration++;
+        _marqueeBounds = null;
+        foreach (var item in Items) item.Icon = null;
         if (IsVisible)
         {
             Hide();
@@ -1837,6 +1811,7 @@ public partial class MainWindow : Window
         _desktopHost?.RefreshZOrder();
         if (visibilityChanged)
         {
+            _ = LoadMissingIconsAsync();
             AppHost.NotifyOrganizerVisibilityChanged(this);
         }
     }
@@ -1868,7 +1843,7 @@ public partial class MainWindow : Window
 
         _folderState.Name = name;
         UpdateFolderNamePresentation(animate: true);
-        QueueSave();
+        AppHost.QueueSave();
         ShowToast("名称已更新");
     }
 
@@ -1900,11 +1875,11 @@ public partial class MainWindow : Window
 
     private void ResetSize_Click(object sender, RoutedEventArgs e)
     {
+        var origin = DisplayPlacementService.Bounds(this);
         Width = DefaultWidth;
         Height = DefaultHeight;
         EnsureVisible();
-        MarkPlacementUserChanged();
-        TrySaveState(showError: false);
+        if (DisplayPlacementService.Bounds(this) != origin) MarkPlacementUserChanged();
         ShowToast("已恢复默认大小");
     }
 
@@ -1924,10 +1899,7 @@ public partial class MainWindow : Window
         {
             e.Cancel = true;
             HideOrganizer();
-            return;
         }
-
-        CaptureState();
     }
 
     private void Window_Closed(object? sender, EventArgs e)
@@ -1936,11 +1908,9 @@ public partial class MainWindow : Window
         _boundsAnimationVersion++;
         _scrollAnimationTimer?.Stop();
         ExitKeyboardMode(restorePreviousForeground: false);
-        Items.CollectionChanged -= Items_CollectionChanged;
         if (_desktopHost is not null)
         {
-            _desktopHost.WorkAreaChanged -= DesktopHost_WorkAreaChanged;
-            _desktopHost.DisplayConfigurationChanged -= DesktopHost_DisplayConfigurationChanged;
+            _desktopHost.DisplayConfigurationChanged -= AppHost.QueueDisplayRestore;
             _desktopHost.Dispose();
         }
     }

@@ -567,7 +567,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        InlineStatus.Text = removed ? "已删除整理块。" : "该整理块已不存在。";
+        InlineStatus.Text = removed ? "已删除整理块。" : "未能删除整理块，请检查桌面项目权限和配置文件后重试。";
         RefreshHiddenOrganizers();
     }
 

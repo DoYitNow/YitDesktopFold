@@ -85,6 +85,10 @@ public sealed class OrganizerFolderState
 
     public List<OrganizerDisplayPlacementState> DisplayPlacements { get; set; } = [];
 
+    // A monitor can have a different placement when used alone or in a group.
+    public Dictionary<string, OrganizerDisplayPlacementState> Layouts { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
+
     public List<ShortcutItem> Shortcuts { get; set; } = [];
 }
 

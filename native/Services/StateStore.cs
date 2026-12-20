@@ -60,15 +60,19 @@ public sealed class StateStore
         AppPaths.EnsureCreated();
         state.SchemaVersion = 5;
         var temporaryPath = AppPaths.StateFile + ".tmp";
-        var json = JsonSerializer.Serialize(state, JsonOptions);
-        File.WriteAllText(temporaryPath, json);
+        using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            JsonSerializer.Serialize(stream, state, JsonOptions);
+        }
 
         if (File.Exists(AppPaths.StateFile))
         {
-            File.Copy(AppPaths.StateFile, AppPaths.BackupStateFile, overwrite: true);
+            File.Replace(temporaryPath, AppPaths.StateFile, AppPaths.BackupStateFile);
         }
-
-        File.Move(temporaryPath, AppPaths.StateFile, overwrite: true);
+        else
+        {
+            File.Move(temporaryPath, AppPaths.StateFile);
+        }
     }
 
     private static OrganizerAppState? TryLoad(string path)
@@ -82,17 +86,35 @@ public sealed class StateStore
         {
             var json = File.ReadAllText(path);
             using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
             var isMultiFolderState = document.RootElement
                 .EnumerateObject()
                 .Any(property => string.Equals(property.Name, "Folders", StringComparison.OrdinalIgnoreCase));
 
             if (isMultiFolderState)
             {
-                return JsonSerializer.Deserialize<OrganizerAppState>(json, JsonOptions);
+                var state = JsonSerializer.Deserialize<OrganizerAppState>(json, JsonOptions);
+                if (state?.Folders is not { Count: > 0 } ||
+                    state.Folders.Any(folder => folder is null ||
+                        folder.Shortcuts?.Any(item => item is null) == true ||
+                        folder.DisplayPlacements?.Any(item => item is null) == true ||
+                        folder.Layouts?.Values.Any(item => item is null) == true))
+                {
+                    return null;
+                }
+                return state;
             }
 
             var legacy = JsonSerializer.Deserialize<LegacyOrganizerState>(json, JsonOptions);
-            if (legacy is null)
+            if (legacy is null || legacy.Shortcuts?.Any(item => item is null) == true ||
+                !document.RootElement.EnumerateObject().Any(property =>
+                    property.Name.Equals("Shortcuts", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.Equals("Left", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.Equals("Width", StringComparison.OrdinalIgnoreCase)))
             {
                 return null;
             }
@@ -202,6 +224,11 @@ public sealed class StateStore
                 .GroupBy(placement => placement.MonitorId.Trim(), StringComparer.OrdinalIgnoreCase)
                 .Select(group => NormalizePlacement(group.Last()))
                 .ToList();
+            folder.Layouts = (folder.Layouts ?? [])
+                .Where(pair => !string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value.MonitorId))
+                .GroupBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => NormalizePlacement(group.Last().Value),
+                    StringComparer.OrdinalIgnoreCase);
             folder.Shortcuts ??= [];
         }
 
@@ -214,8 +241,8 @@ public sealed class StateStore
         MonitorId = placement.MonitorId.Trim(),
         LeftRatio = NormalizeRatio(placement.LeftRatio),
         TopRatio = NormalizeRatio(placement.TopRatio),
-        WidthRatio = NormalizeRatio(placement.WidthRatio, 0.05),
-        HeightRatio = NormalizeRatio(placement.HeightRatio, 0.05),
+        WidthRatio = NormalizeRatio(placement.WidthRatio, 0.00001),
+        HeightRatio = NormalizeRatio(placement.HeightRatio, 0.00001),
     };
 
     private static double NormalizeRatio(double value, double minimum = 0) =>
@@ -230,7 +257,7 @@ public sealed class StateStore
 
         var corruptPath = Path.Combine(
             AppPaths.RootDirectory,
-            $"state.corrupt-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+            $"state.corrupt-{DateTime.Now:yyyyMMdd-HHmmss-fffffff}.json");
 
         try
         {

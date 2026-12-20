@@ -14,81 +14,143 @@ public sealed class DesktopCatalogService : IDisposable
     private readonly List<FileSystemWatcher> _watchers = [];
     private Timer? _debounceTimer;
     private bool _disposed;
+    private readonly HashSet<string> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private bool _needsRescan;
+    private bool _restartWatchers;
+    private readonly bool _watch;
+    private static readonly string[] Roots = new[] { AppPaths.DesktopDirectory, AppPaths.CommonDesktopDirectory }
+        .Where(path => !string.IsNullOrWhiteSpace(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
     public DesktopCatalogService(bool watchForChanges = true)
     {
-        if (!watchForChanges)
+        _watch = watchForChanges;
+        if (_watch)
         {
-            return;
-        }
-
-        AddWatcher(AppPaths.DesktopDirectory);
-        if (!string.Equals(
-                AppPaths.DesktopDirectory,
-                AppPaths.CommonDesktopDirectory,
-                StringComparison.OrdinalIgnoreCase))
-        {
-            AddWatcher(AppPaths.CommonDesktopDirectory);
+            foreach (var root in Roots)
+            {
+                AddWatcher(root);
+            }
         }
     }
 
     public event EventHandler? CatalogChanged;
 
-    public IReadOnlyList<DesktopCatalogEntry> GetSnapshot()
+    public bool Reconcile(OrganizerAppState state) => Reconcile(state, null);
+
+    public bool ReconcilePending(OrganizerAppState state, out HashSet<string>? paths)
     {
-        var entries = new List<DesktopCatalogEntry>();
-        var identities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        EnumerateDirectory(AppPaths.DesktopDirectory, entries, identities);
-        EnumerateDirectory(AppPaths.CommonDesktopDirectory, entries, identities);
-        if (AppPaths.UsesRealWindowsDesktop)
+        bool restart;
+        lock (_sync)
         {
-            foreach (var entry in DesktopShellItemService.EnumerateVisibleItems())
-            {
-                if (identities.Add(entry.Identity))
-                {
-                    entries.Add(entry);
-                }
-            }
+            restart = _restartWatchers;
+            _restartWatchers = false;
+            paths = _needsRescan ? null : new HashSet<string>(_pending, StringComparer.OrdinalIgnoreCase);
+            _needsRescan = false;
+            _pending.Clear();
         }
-        return entries;
+        if (restart)
+        {
+            foreach (var watcher in _watchers) watcher.Dispose();
+            _watchers.Clear();
+        }
+        return Reconcile(state, paths);
     }
 
-    public bool Reconcile(OrganizerAppState state)
+    // A watcher batch includes both sides of renames. Only these paths need
+    // identity lookups. On overflow/startup scan the entire root instead.
+    internal bool Reconcile(OrganizerAppState state, HashSet<string>? paths)
     {
-        state.Folders ??= [];
-        if (state.Folders.Count == 0)
+        var byIdentity = new Dictionary<string, DesktopCatalogEntry>(StringComparer.OrdinalIgnoreCase);
+        var byPath = new Dictionary<string, DesktopCatalogEntry>(StringComparer.OrdinalIgnoreCase);
+        var incomplete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var root in Roots)
         {
-            state.Folders.Add(new OrganizerFolderState());
+            try
+            {
+                if (!Directory.Exists(root))
+                {
+                    foreach (var watcher in _watchers.Where(w => w.Path.Equals(root, StringComparison.OrdinalIgnoreCase)).ToArray())
+                    {
+                        watcher.Dispose();
+                        _watchers.Remove(watcher);
+                    }
+                    incomplete.Add(root);
+                    continue;
+                }
+                if (_watch && paths is null && !_watchers.Any(w => w.Path.Equals(root, StringComparison.OrdinalIgnoreCase)))
+                {
+                    AddWatcher(root);
+                }
+
+                var candidates = paths is null ? Directory.EnumerateFileSystemEntries(root) :
+                    paths.Where(path => string.Equals(Path.GetDirectoryName(path), root, StringComparison.OrdinalIgnoreCase));
+                foreach (var path in candidates)
+                {
+                    if (Path.GetFileName(path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        var attributes = File.GetAttributes(path);
+                        var entry = new DesktopCatalogEntry(DesktopItemIdentityService.GetIdentity(path), path,
+                            (attributes & FileAttributes.Directory) != 0 ? Path.GetFileName(path) : Path.GetFileNameWithoutExtension(path));
+                        byIdentity.TryAdd(entry.Identity, entry);
+                        byPath[path] = entry;
+                    }
+                    catch (FileNotFoundException) { }
+                    catch (DirectoryNotFoundException) when (Directory.Exists(root)) { }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or SecurityException)
+            {
+                incomplete.Add(root);
+            }
         }
 
-        var snapshot = GetSnapshot();
-        var byIdentity = snapshot.ToDictionary(entry => entry.Identity, StringComparer.OrdinalIgnoreCase);
-        var byPath = snapshot.ToDictionary(entry => entry.Path, StringComparer.OrdinalIgnoreCase);
-        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_watch && (incomplete.Count > 0 || _watchers.Count < Roots.Length))
+        {
+            ScheduleChanged(null, 5000);
+        }
         var changed = false;
-
+        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var folder in state.Folders)
         {
-            folder.Shortcuts ??= [];
             for (var index = folder.Shortcuts.Count - 1; index >= 0; index--)
             {
                 var item = folder.Shortcuts[index];
-                DesktopCatalogEntry? entry = null;
-                if (!string.IsNullOrWhiteSpace(item.DesktopIdentity))
+                if (paths is not null && !paths.Contains(item.LaunchPath))
                 {
-                    byIdentity.TryGetValue(item.DesktopIdentity, out entry);
+                    continue;
                 }
 
-                if (entry is null &&
-                    DesktopShellItemService.IsShellNamespacePath(item.LaunchPath) &&
-                    DesktopShellItemService.TryGetCatalogEntry(item.LaunchPath, out var shellEntry))
+                byIdentity.TryGetValue(item.DesktopIdentity, out var entry);
+                if (entry is null && DesktopShellItemService.IsShellNamespacePath(item.LaunchPath))
                 {
-                    entry = shellEntry;
+                    if (DesktopShellItemService.TryGetCatalogEntry(item.LaunchPath, out var shellEntry))
+                    {
+                        entry = shellEntry;
+                    }
                 }
-
-                if (entry is null && !string.IsNullOrWhiteSpace(item.LaunchPath))
+                else if (entry is null)
                 {
-                    byPath.TryGetValue(NormalizePath(item.LaunchPath), out entry);
+                    if (incomplete.Contains(Path.GetDirectoryName(item.LaunchPath) ?? string.Empty))
+                    {
+                        continue;
+                    }
+
+                    if (byPath.TryGetValue(item.LaunchPath, out var samePath))
+                    {
+                        // A valid file ID must not follow a replacement at the same path.
+                        if (!DesktopItemIdentityService.IsStable(item.DesktopIdentity))
+                        {
+                            entry = samePath;
+                        }
+                        else if (!DesktopItemIdentityService.IsStable(samePath.Identity))
+                        {
+                            continue; // temporarily unable to verify the file
+                        }
+                    }
                 }
 
                 if (entry is null || !claimed.Add(entry.Identity))
@@ -97,11 +159,9 @@ public sealed class DesktopCatalogService : IDisposable
                     changed = true;
                     continue;
                 }
-
                 changed |= UpdateReference(item, entry);
             }
         }
-
         return changed;
     }
 
@@ -170,45 +230,6 @@ public sealed class DesktopCatalogService : IDisposable
         return changed;
     }
 
-    private static void EnumerateDirectory(
-        string directory,
-        ICollection<DesktopCatalogEntry> entries,
-        ISet<string> identities)
-    {
-        try
-        {
-            if (!Directory.Exists(directory))
-            {
-                return;
-            }
-
-            foreach (var path in Directory.EnumerateFileSystemEntries(directory))
-            {
-                if (string.Equals(Path.GetFileName(path), "desktop.ini", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                try
-                {
-                    var identity = DesktopItemIdentityService.GetIdentity(path);
-                    if (identities.Add(identity))
-                    {
-                        entries.Add(new DesktopCatalogEntry(identity, NormalizePath(path), GetDisplayName(path)));
-                    }
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
-                {
-                    // A single transient or protected desktop entry must not stop the catalog.
-                }
-            }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
-        {
-            // Public Desktop can be unavailable under restrictive policies.
-        }
-    }
-
     private void AddWatcher(string directory)
     {
         try
@@ -222,25 +243,36 @@ public sealed class DesktopCatalogService : IDisposable
             {
                 IncludeSubdirectories = false,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
-                EnableRaisingEvents = true,
             };
             watcher.Created += Watcher_Changed;
             watcher.Deleted += Watcher_Changed;
             watcher.Renamed += Watcher_Changed;
             watcher.Error += Watcher_Error;
+            watcher.EnableRaisingEvents = true;
             _watchers.Add(watcher);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or SecurityException)
         {
-            // The explicit refresh path remains available if a watcher is unavailable.
+            ScheduleChanged(null, 5000);
         }
     }
 
-    private void Watcher_Changed(object sender, FileSystemEventArgs e) => ScheduleChanged();
+    private void Watcher_Changed(object sender, FileSystemEventArgs e)
+    {
+        if (e is RenamedEventArgs rename)
+        {
+            ScheduleChanged(rename.OldFullPath);
+        }
+        ScheduleChanged(e.FullPath);
+    }
 
-    private void Watcher_Error(object sender, ErrorEventArgs e) => ScheduleChanged();
+    private void Watcher_Error(object sender, ErrorEventArgs e)
+    {
+        lock (_sync) _restartWatchers = true;
+        ScheduleChanged(null);
+    }
 
-    private void ScheduleChanged()
+    private void ScheduleChanged(string? path, int delay = 180)
     {
         lock (_sync)
         {
@@ -248,13 +280,21 @@ public sealed class DesktopCatalogService : IDisposable
             {
                 return;
             }
+            if (path is null || _pending.Count >= 512)
+            {
+                _needsRescan = true;
+            }
+            else if (!_needsRescan)
+            {
+                _pending.Add(path);
+            }
 
             _debounceTimer ??= new Timer(
                 _ => CatalogChanged?.Invoke(this, EventArgs.Empty),
                 null,
                 Timeout.Infinite,
                 Timeout.Infinite);
-            _debounceTimer.Change(180, Timeout.Infinite);
+            _debounceTimer.Change(delay, Timeout.Infinite);
         }
     }
 

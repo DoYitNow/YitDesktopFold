@@ -11,11 +11,12 @@ using YitDesktopFold.Native.Services;
 
 namespace YitDesktopFold.Native.Tests;
 
-internal static class Program
+internal static partial class Program
 {
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args is ["--check-layout", var path]) return CheckLayout(path);
         var testRoot = Path.Combine(Path.GetTempPath(), "YitDesktopFold.Tests", Guid.NewGuid().ToString("N"));
         var desktopRoot = Path.Combine(testRoot, "Desktop");
         var commonDesktopRoot = Path.Combine(testRoot, "PublicDesktop");
@@ -36,6 +37,16 @@ internal static class Program
             TestFixedLayoutGeometry();
             TestMagneticSnapGeometry();
             TestDisplayPlacementMapping();
+            TestLayoutProfiles();
+            TestStateShapeAndCollision(desktopRoot);
+            TestVisibilityTransactions(desktopRoot, testRoot);
+            TestDirectoryNotifications(desktopRoot);
+            Console.WriteLine("PASS: real Windows watcher rename and deletion batches");
+            TestMarqueeAndIconCache();
+            Console.WriteLine("PASS: 100 topology transitions, DPI, 4K, legacy display mapping, fallback and restart");
+            Console.WriteLine("PASS: structural backup recovery and conflicting legacy files");
+            Console.WriteLine("PASS: offline roots, incremental rename, write-ahead failure, replacement identity and clean exit");
+            Console.WriteLine("PASS: marquee clipping, icon deduplication, invalidation, concurrency and eviction");
             Console.WriteLine("PASS: desktop catalog classification, identity sync, and file safety");
             Console.WriteLine("PASS: denied write-attributes ACL never claims visibility ownership");
             Console.WriteLine("PASS: Shell IDList drag classification for virtual Desktop icons");
