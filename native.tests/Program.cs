@@ -28,6 +28,9 @@ internal static partial class Program
 
         try
         {
+            if (args is ["--benchmark"] or ["--benchmark-startup"])
+                return Benchmark(desktopRoot, args[0] == "--benchmark-startup");
+
             TestDesktopCatalogClassificationAndSync(testRoot, desktopRoot, commonDesktopRoot);
             TestVisibilityOwnershipResetOnPermissionFailure(commonDesktopRoot);
             TestShellNamespaceDragClassification();
@@ -43,6 +46,10 @@ internal static partial class Program
             TestDirectoryNotifications(desktopRoot);
             Console.WriteLine("PASS: real Windows watcher rename and deletion batches");
             TestMarqueeAndIconCache();
+            TestCatalogFastPaths(desktopRoot, commonDesktopRoot);
+            TestCollectionChanges();
+            TestIconFastPaths();
+            Console.WriteLine("PASS: fast catalog recovery, state encodings, minimal UI changes, icon preloading and frame accuracy");
             Console.WriteLine("PASS: 100 topology transitions, DPI, 4K, legacy display mapping, fallback and restart");
             Console.WriteLine("PASS: structural backup recovery and conflicting legacy files");
             Console.WriteLine("PASS: offline roots, incremental rename, write-ahead failure, replacement identity and clean exit");

@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using YitDesktopFold.Native.Models;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -34,6 +35,24 @@ public sealed class ShellIconService
     public ShellIconService() : this(ExtractIcon) { }
 
     internal ShellIconService(Func<string, ImageSource?> extract) => _extract = extract;
+
+    // Overlap the initial Shell requests with WPF construction. Round-robin
+    // across blocks so a large first block cannot monopolize the cache.
+    internal void PrimeStartup(IReadOnlyList<OrganizerFolderState> folders)
+    {
+        var remaining = MaximumCachedIcons;
+        for (var row = 0; remaining > 0; row++)
+        {
+            var before = remaining;
+            foreach (var folder in folders)
+            {
+                if (row >= folder.Shortcuts.Count) continue;
+                _ = GetIconAsync(folder.Shortcuts[row].LaunchPath);
+                if (--remaining == 0) return;
+            }
+            if (remaining == before) break;
+        }
+    }
 
     public Task<ImageSource?> GetIconAsync(string path)
     {
@@ -193,7 +212,7 @@ public sealed class ShellIconService
         }
     }
 
-    private static BitmapSource RemoveLowAlphaCanvasFrame(BitmapSource source)
+    internal static BitmapSource RemoveLowAlphaCanvasFrame(BitmapSource source)
     {
         if (source.PixelWidth <= ShellCanvasFrameDepth * 2 ||
             source.PixelHeight <= ShellCanvasFrameDepth * 2)
@@ -201,39 +220,42 @@ public sealed class ShellIconService
             return source;
         }
 
+        var width = source.PixelWidth;
+        var height = source.PixelHeight;
+        var stride = width * 4;
+        var depth = ShellCanvasFrameDepth;
+        var perimeter = 2 * depth * (width + height - 2 * depth);
+        var required = (int)Math.Ceiling(perimeter * 0.92);
         var normalized = source.Format == PixelFormats.Pbgra32
             ? source
             : new FormatConvertedBitmap(source, PixelFormats.Pbgra32, null, 0);
-        var stride = normalized.PixelWidth * 4;
-        var pixels = new byte[stride * normalized.PixelHeight];
+
+        // One transparent row usually rules out the 92% perimeter signature.
+        // Only allocate and copy the full bitmap if it can still qualify.
+        var row = new byte[stride];
+        normalized.CopyPixels(new Int32Rect(0, 0, width, 1), row, stride, 0);
+        var allowedEmpty = perimeter - required;
+        if (!CheckFrameStrip(row, ref allowedEmpty)) return source;
+
+        var pixels = new byte[stride * height];
         normalized.CopyPixels(pixels, stride, 0);
-
-        if (!HasLowAlphaCanvasFrame(
-                pixels,
-                normalized.PixelWidth,
-                normalized.PixelHeight,
-                stride))
+        pixels.AsSpan(0, stride).Clear();
+        for (var y = 1; y < height; y++)
         {
-            return source;
-        }
-
-        for (var y = 0; y < normalized.PixelHeight; y++)
-        {
-            for (var x = 0; x < normalized.PixelWidth; x++)
+            var line = pixels.AsSpan(y * stride, stride);
+            if (y < depth || y >= height - depth)
             {
-                if (x >= ShellCanvasFrameDepth &&
-                    x < normalized.PixelWidth - ShellCanvasFrameDepth &&
-                    y >= ShellCanvasFrameDepth &&
-                    y < normalized.PixelHeight - ShellCanvasFrameDepth)
-                {
-                    continue;
-                }
-
-                var offset = y * stride + x * 4;
-                pixels[offset] = 0;
-                pixels[offset + 1] = 0;
-                pixels[offset + 2] = 0;
-                pixels[offset + 3] = 0;
+                if (!CheckFrameStrip(line, ref allowedEmpty)) return source;
+                line.Clear();
+            }
+            else
+            {
+                var left = line[..(depth * 4)];
+                var right = line[^(depth * 4)..];
+                if (!CheckFrameStrip(left, ref allowedEmpty) ||
+                    !CheckFrameStrip(right, ref allowedEmpty)) return source;
+                left.Clear();
+                right.Clear();
             }
         }
 
@@ -247,6 +269,16 @@ public sealed class ShellIconService
             pixels,
             stride);
         return CropExcessCanvasPadding(frameCleaned, pixels, stride);
+    }
+
+    private static bool CheckFrameStrip(ReadOnlySpan<byte> strip, ref int allowedEmpty)
+    {
+        for (var i = 3; i < strip.Length; i += 4)
+        {
+            if (strip[i] > ShellCanvasFrameMaxAlpha) return false;
+            if (strip[i] == 0 && --allowedEmpty < 0) return false;
+        }
+        return true;
     }
 
     private static BitmapSource CropExcessCanvasPadding(
@@ -306,44 +338,6 @@ public sealed class ShellIconService
         return new CroppedBitmap(
             source,
             new Int32Rect(cropX, cropY, cropSize, cropSize));
-    }
-
-    private static bool HasLowAlphaCanvasFrame(
-        byte[] pixels,
-        int width,
-        int height,
-        int stride)
-    {
-        var sampledPixels = 0;
-        var lowAlphaPixels = 0;
-
-        for (var y = 0; y < height; y++)
-        {
-            for (var x = 0; x < width; x++)
-            {
-                if (x >= ShellCanvasFrameDepth &&
-                    x < width - ShellCanvasFrameDepth &&
-                    y >= ShellCanvasFrameDepth &&
-                    y < height - ShellCanvasFrameDepth)
-                {
-                    continue;
-                }
-
-                sampledPixels++;
-                var alpha = pixels[y * stride + x * 4 + 3];
-                if (alpha > ShellCanvasFrameMaxAlpha)
-                {
-                    return false;
-                }
-
-                if (alpha > 0)
-                {
-                    lowAlphaPixels++;
-                }
-            }
-        }
-
-        return lowAlphaPixels >= sampledPixels * 0.92;
     }
 
     private static string? ResolveShortcutTarget(string path)

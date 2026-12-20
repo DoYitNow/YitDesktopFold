@@ -127,19 +127,43 @@ public partial class MainWindow : Window
     public void SynchronizeItemsFromState()
     {
         var incoming = _folderState.Shortcuts;
-        if (!Items.SequenceEqual(incoming))
-        {
-            for (var i = 0; i < incoming.Count; i++)
-            {
-                if (i < Items.Count && Items[i] == incoming[i]) continue;
-                var from = Items.IndexOf(incoming[i]);
-                if (from >= 0) Items.Move(from, i);
-                else Items.Insert(i, incoming[i]);
-            }
-            while (Items.Count > incoming.Count) Items.RemoveAt(Items.Count - 1);
-        }
+        SynchronizeCollection(Items, incoming);
         _marqueeBounds = null;
         _ = LoadMissingIconsAsync();
+    }
+
+    internal static void SynchronizeCollection(ObservableCollection<ShortcutItem> items, List<ShortcutItem> incoming)
+    {
+        var first = 0;
+        while (first < items.Count && first < incoming.Count && items[first] == incoming[first])
+            first++;
+        if (first == items.Count && first == incoming.Count) return;
+
+        // A single drag within a block should produce exactly one Move event,
+        // including when the item is sent to the end of a long list.
+        if (items.Count == incoming.Count)
+        {
+            var last = items.Count - 1;
+            while (last > first && items[last] == incoming[last]) last--;
+            if (items[first] == incoming[last])
+                items.Move(first, last);
+        }
+        else if (items.Count > incoming.Count)
+        {
+            // Remove obsolete entries before reordering so the surviving
+            // containers keep their selection, focus and bindings.
+            var retained = incoming.ToHashSet();
+            for (var i = items.Count - 1; i >= first; i--)
+                if (!retained.Contains(items[i])) items.RemoveAt(i);
+        }
+        for (var i = first; i < incoming.Count; i++)
+        {
+            if (i < items.Count && items[i] == incoming[i]) continue;
+            var from = i < items.Count ? items.IndexOf(incoming[i]) : -1;
+            if (from >= 0) items.Move(from, i);
+            else items.Insert(i, incoming[i]);
+        }
+        while (items.Count > incoming.Count) items.RemoveAt(items.Count - 1);
     }
 
     private List<(ShortcutItem Item, Rect Bounds)>? _marqueeBounds;
@@ -342,12 +366,26 @@ public partial class MainWindow : Window
     {
         if (!IsVisible || _isClosed) return;
         var generation = ++_iconLoadGeneration;
-        foreach (var item in Items.Where(i => i.Icon is null).ToArray())
+        var missing = Items.Select((item, index) => (item, index)).Where(pair => pair.item.Icon is null).ToArray();
+        if (missing.Length == 0) return;
+
+        // Both lanes resume on the UI dispatcher. A slow Shell handler no
+        // longer blocks every subsequent item in a single organizer.
+        var next = 0;
+        await Task.WhenAll(LoadNextAsync(), LoadNextAsync());
+
+        async Task LoadNextAsync()
         {
-            var path = item.LaunchPath;
-            var icon = await _iconService.GetIconAsync(path);
-            if (_isClosed || generation != _iconLoadGeneration) return;
-            if (item.LaunchPath == path && Items.Contains(item)) item.Icon = icon;
+            while (next < missing.Length)
+            {
+                var (item, index) = missing[next++];
+                var path = item.LaunchPath;
+                var icon = await _iconService.GetIconAsync(path);
+                if (_isClosed || generation != _iconLoadGeneration) return;
+                if (item.LaunchPath == path &&
+                    ((index < Items.Count && Items[index] == item) || Items.Contains(item)))
+                    item.Icon = icon;
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 #define AppName "YitDesktopFold"
-#define AppVersion "0.1.2"
+#define AppVersion "0.1.3"
 #define AppPublisher "DoYitNow"
 #define AppExeName "YitDesktopFold.exe"
 
@@ -32,7 +32,7 @@ ChangesAssociations=no
 ChangesEnvironment=no
 
 [Files]
-Source: "..\artifacts\publish\win-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\artifacts\publish\{#AppVersion}\win-x64\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\YitDesktopFold"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"

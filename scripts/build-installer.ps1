@@ -5,28 +5,23 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $projectPath = Join-Path $repoRoot "native\YitDesktopFold.Native.csproj"
-$publishDirectory = [System.IO.Path]::GetFullPath((Join-Path $repoRoot "artifacts\publish\win-x64"))
+$version = ([xml](Get-Content -LiteralPath $projectPath -Raw)).Project.PropertyGroup.Version
+$publishDirectory = [System.IO.Path]::GetFullPath((Join-Path $repoRoot "artifacts\publish\$version\win-x64"))
 $installerScript = Join-Path $repoRoot "installer\YitDesktopFold.iss"
 $releaseDirectory = Join-Path $repoRoot "release"
-$installerPath = Join-Path $releaseDirectory "YitDesktopFold-Setup-0.1.2-win-x64.exe"
+$installerPath = Join-Path $releaseDirectory "YitDesktopFold-Setup-$version-win-x64.exe"
 
-if (-not $publishDirectory.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Publish directory resolved outside the repository."
-}
-
-if (Test-Path -LiteralPath $publishDirectory) {
-    Remove-Item -LiteralPath $publishDirectory -Recurse -Force
-}
-
+# Inno compresses the installer. Keep the installed bundle uncompressed
+# and precompiled to avoid paying decompression costs on every launch.
 dotnet publish $projectPath `
     --configuration $Configuration `
     --runtime win-x64 `
     --self-contained true `
     --output $publishDirectory `
     -p:PublishSingleFile=true `
-    -p:EnableCompressionInSingleFile=true `
+    -p:EnableCompressionInSingleFile=false `
     -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:PublishReadyToRun=false `
+    -p:PublishReadyToRun=true `
     -p:PublishTrimmed=false `
     -p:DebugType=None `
     -p:DebugSymbols=false

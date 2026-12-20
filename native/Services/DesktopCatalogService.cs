@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Security;
 using System.Threading;
 using YitDesktopFold.Native.Models;
@@ -56,9 +57,28 @@ public sealed class DesktopCatalogService : IDisposable
         return Reconcile(state, paths);
     }
 
-    // A watcher batch includes both sides of renames. Only these paths need
-    // identity lookups. On overflow/startup scan the entire root instead.
     internal bool Reconcile(OrganizerAppState state, HashSet<string>? paths)
+    {
+        // A rename batch contains both names, so at least one tracked path
+        // must participate. Unrelated creates and deletes need no disk I/O.
+        if (paths is not null && !state.Folders.Any(folder =>
+            folder.Shortcuts.Any(item => paths.Contains(item.LaunchPath))))
+            return false;
+
+        HashSet<string>? assigned = null;
+        if (paths is null)
+        {
+            assigned = new(StringComparer.OrdinalIgnoreCase);
+            foreach (var folder in state.Folders)
+            foreach (var item in folder.Shortcuts)
+                if (!DesktopShellItemService.IsShellNamespacePath(item.LaunchPath))
+                    assigned.Add(item.LaunchPath);
+        }
+
+        return ReconcileCore(state, paths, assigned);
+    }
+
+    private bool ReconcileCore(OrganizerAppState state, HashSet<string>? paths, HashSet<string>? assigned)
     {
         var byIdentity = new Dictionary<string, DesktopCatalogEntry>(StringComparer.OrdinalIgnoreCase);
         var byPath = new Dictionary<string, DesktopCatalogEntry>(StringComparer.OrdinalIgnoreCase);
@@ -82,10 +102,13 @@ public sealed class DesktopCatalogService : IDisposable
                     AddWatcher(root);
                 }
 
-                var candidates = paths is null ? Directory.EnumerateFileSystemEntries(root) :
-                    paths.Where(path => string.Equals(Path.GetDirectoryName(path), root, StringComparison.OrdinalIgnoreCase));
+                if (assigned is { Count: 0 }) continue;
+                var candidates = paths is null
+                    ? EnumerateCandidates(root, assigned)
+                    : paths.Where(path => string.Equals(Path.GetDirectoryName(path), root, StringComparison.OrdinalIgnoreCase));
                 foreach (var path in candidates)
                 {
+                    if (assigned is not null && !assigned.Contains(path)) continue;
                     if (Path.GetFileName(path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
@@ -105,6 +128,20 @@ public sealed class DesktopCatalogService : IDisposable
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or SecurityException)
             {
                 incomplete.Add(root);
+            }
+        }
+
+        // A tracked file may have been renamed while the app was closed,
+        // even if a replacement now occupies its old name. Before changing
+        // any state, retry by file ID across both roots in that case.
+        if (assigned is { Count: > 0 })
+        {
+            foreach (var folder in state.Folders)
+            foreach (var item in folder.Shortcuts)
+            {
+                if (DesktopItemIdentityService.IsStable(item.DesktopIdentity) &&
+                    !byIdentity.ContainsKey(item.DesktopIdentity))
+                    return ReconcileCore(state, null, null);
             }
         }
 
@@ -163,6 +200,30 @@ public sealed class DesktopCatalogService : IDisposable
             }
         }
         return changed;
+    }
+
+    private static IEnumerable<string> EnumerateCandidates(string root, HashSet<string>? assigned)
+    {
+        // Preserve on-disk case and include hidden/system entries. Filter on
+        // spans before allocating paths. Hash matches still require a full
+        // path comparison in ReconcileCore, so collisions cannot assign files.
+        HashSet<int>? names = null;
+        if (assigned is not null)
+        {
+            names = [];
+            foreach (var path in assigned)
+            {
+                if (Path.GetDirectoryName(path.AsSpan()).Equals(Path.TrimEndingDirectorySeparator(root.AsSpan()), StringComparison.OrdinalIgnoreCase))
+                    names.Add(string.GetHashCode(Path.GetFileName(path.AsSpan()), StringComparison.OrdinalIgnoreCase));
+            }
+            if (names.Count == 0) return [];
+        }
+        var entries = new FileSystemEnumerable<string>(root, (ref FileSystemEntry entry) => entry.ToFullPath(),
+            new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, BufferSize = 65536 });
+        if (names is not null)
+            entries.ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                names.Contains(string.GetHashCode(entry.FileName, StringComparison.OrdinalIgnoreCase));
+        return entries;
     }
 
     public ShortcutItem CreateReference(string path, int accentIndex = 0)

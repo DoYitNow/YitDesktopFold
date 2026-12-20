@@ -1,17 +1,12 @@
 using System.Security;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using YitDesktopFold.Native.Models;
 
 namespace YitDesktopFold.Native.Services;
 
 public sealed class StateStore
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        WriteIndented = true,
-    };
-
     public OrganizerAppState Load()
     {
         try
@@ -62,7 +57,7 @@ public sealed class StateStore
         var temporaryPath = AppPaths.StateFile + ".tmp";
         using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
         {
-            JsonSerializer.Serialize(stream, state, JsonOptions);
+            JsonSerializer.Serialize(stream, state, StateJsonContext.Default.OrganizerAppState);
         }
 
         if (File.Exists(AppPaths.StateFile))
@@ -75,6 +70,20 @@ public sealed class StateStore
         }
     }
 
+    private static JsonDocument ReadDocument(string path)
+    {
+        using var stream = File.OpenRead(path);
+        // Keep BOM-based UTF-16/32 detection for older, externally edited files.
+        var first = stream.ReadByte();
+        stream.Position = 0;
+        if (first is 0 or 0xFF or 0xFE)
+        {
+            using var reader = new StreamReader(stream);
+            return JsonDocument.Parse(reader.ReadToEnd());
+        }
+        return JsonDocument.Parse(stream);
+    }
+
     private static OrganizerAppState? TryLoad(string path)
     {
         if (!File.Exists(path))
@@ -84,8 +93,7 @@ public sealed class StateStore
 
         try
         {
-            var json = File.ReadAllText(path);
-            using var document = JsonDocument.Parse(json);
+            using var document = ReadDocument(path);
             if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
                 return null;
@@ -97,7 +105,7 @@ public sealed class StateStore
 
             if (isMultiFolderState)
             {
-                var state = JsonSerializer.Deserialize<OrganizerAppState>(json, JsonOptions);
+                var state = document.RootElement.Deserialize(StateJsonContext.Default.OrganizerAppState);
                 if (state?.Folders is not { Count: > 0 } ||
                     state.Folders.Any(folder => folder is null ||
                         folder.Shortcuts?.Any(item => item is null) == true ||
@@ -109,7 +117,7 @@ public sealed class StateStore
                 return state;
             }
 
-            var legacy = JsonSerializer.Deserialize<LegacyOrganizerState>(json, JsonOptions);
+            var legacy = document.RootElement.Deserialize(StateJsonContext.Default.LegacyOrganizerState);
             if (legacy is null || legacy.Shortcuts?.Any(item => item is null) == true ||
                 !document.RootElement.EnumerateObject().Any(property =>
                     property.Name.Equals("Shortcuts", StringComparison.OrdinalIgnoreCase) ||
@@ -323,7 +331,7 @@ public sealed class StateStore
         }
     }
 
-    private sealed class LegacyOrganizerState
+    internal sealed class LegacyOrganizerState
     {
         public double? Left { get; set; }
 
@@ -338,3 +346,8 @@ public sealed class StateStore
         public List<ShortcutItem>? Shortcuts { get; set; }
     }
 }
+
+[JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, WriteIndented = true)]
+[JsonSerializable(typeof(OrganizerAppState))]
+[JsonSerializable(typeof(StateStore.LegacyOrganizerState))]
+internal partial class StateJsonContext : JsonSerializerContext { }

@@ -77,6 +77,7 @@ public partial class App : Application
         var catalogChanged = _desktopCatalog.Reconcile(_state);
         SynchronizeVisibility(_state.Folders.SelectMany(folder => folder.Shortcuts), catalogChanged);
         _desktopCatalog.CatalogChanged += DesktopCatalog_CatalogChanged;
+        _iconService.PrimeStartup(_state.Folders);
 
         _saveTimer = new DispatcherTimer(DispatcherPriority.ApplicationIdle)
         {
